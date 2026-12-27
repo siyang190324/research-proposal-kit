@@ -29,10 +29,11 @@ debate_policy:
   reuse_thread_within_section: true
 
 # 有序候选模型列表（从上至下扫描，取首个与当前主控模型不同且可用的条目）
-# 可按你自己在 T3 Code 中启用的 Provider/Model 自由增删或调整顺序。
+# 默认配置：模型 1 Gemini Neon (High)，模型 2 GPT-6.3 Astra (High, Fast)
+# 如需增删或调整本机模型顺序，可直接编辑本文件或创建不入库的 `proposal-models.local.yaml`。
 models:
   - id: gemini-4-neon
-    display_name: "Gemini 4 Neon (High)"
+    display_name: "Gemini Neon (High)"
     providerInstanceId: antigravity
     driverKind: antigravity
     model: gemini-4-neon
@@ -43,7 +44,7 @@ models:
       thought_level: high
 
   - id: gpt-6.3-astra
-    display_name: "GPT-6.3 Astra (High, Priority)"
+    display_name: "GPT-6.3 Astra (High, Fast)"
     providerInstanceId: codex
     driverKind: codex
     model: gpt-6.3-astra
@@ -53,35 +54,3 @@ models:
     options:
       reasoningEffort: high
       serviceTier: priority
-
-  - id: claude-opus-5-6
-    display_name: "Claude Opus 5.6 (High)"
-    providerInstanceId: claudeAgent
-    driverKind: claudeAgent
-    model: claude-opus-5-6
-    family: claude
-    tier: flagship
-    enabled: true
-    options:
-      effort: high
-
-  - id: step-5
-    display_name: "Step 5"
-    providerInstanceId: claude-step5
-    driverKind: claudeAgent
-    model: step-5
-    family: step
-    tier: flagship
-    enabled: true
-    options: {}
-
-  - id: gemini-4-carbon
-    display_name: "Gemini 4 Carbon (High)"
-    providerInstanceId: antigravity
-    driverKind: antigravity
-    model: gemini-4-carbon
-    family: gemini
-    tier: strong
-    enabled: true
-    options:
-      thought_level: high

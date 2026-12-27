@@ -22,9 +22,12 @@ class TestYamlAndPeerResolution(unittest.TestCase):
         cfg = pt.load_models_config(REPO_ROOT)
         self.assertEqual(cfg.get("orchestrator"), "t3-code")
         self.assertTrue(cfg["peer_selection"]["prefer_different_family"])
-        self.assertGreaterEqual(len(cfg["models"]), 4)
+        self.assertEqual(len(cfg["models"]), 2)
         self.assertEqual(cfg["models"][0]["model"], "gemini-4-neon")
+        self.assertEqual(cfg["models"][0]["options"].get("thought_level"), "high")
         self.assertEqual(cfg["models"][1]["model"], "gpt-6.3-astra")
+        self.assertEqual(cfg["models"][1]["options"].get("reasoningEffort"), "high")
+        self.assertEqual(cfg["models"][1]["options"].get("serviceTier"), "priority")
 
     def test_resolve_peer_cross_family_and_symmetry(self) -> None:
         cfg = pt.load_models_config(REPO_ROOT)
@@ -39,10 +42,9 @@ class TestYamlAndPeerResolution(unittest.TestCase):
         self.assertTrue(r2["found"])
         self.assertEqual(r2["delegateTarget"]["model"], "gemini-4-neon")
 
-        # When first different model is excluded (service_error) -> advances to next different model
+        # When the only other configured model is excluded and no runtime capabilities -> not found
         r3 = pt.resolve_peer_model(cfg, "antigravity", "gemini-4-neon", exclude=["codex/gpt-6.3-astra"])
-        self.assertTrue(r3["found"])
-        self.assertEqual(r3["delegateTarget"]["model"], "claude-opus-5-6")
+        self.assertFalse(r3["found"])
 
     def test_resolve_peer_respects_runtime_capabilities_and_disabled_providers(self) -> None:
         cfg = pt.load_models_config(REPO_ROOT)
@@ -72,7 +74,8 @@ class TestYamlAndPeerResolution(unittest.TestCase):
         }
         r = pt.resolve_peer_model(cfg, "antigravity", "gemini-4-neon", capabilities=caps)
         self.assertTrue(r["found"])
-        # Skips disabled codex & unavailable claudeAgent, avoids same-family carbon, picks step-5!
+        # Skips disabled codex in YAML, falls back to runtime capabilities, avoids same-family carbon, picks step-5!
+        self.assertEqual(r["source"], "runtime_capabilities")
         self.assertEqual(r["delegateTarget"]["providerInstanceId"], "claude-step5")
         self.assertEqual(r["delegateTarget"]["model"], "step-5")
 
