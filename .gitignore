@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# Local overrides & secrets (never commit)
+proposal-models.local.yaml
+*.local.yaml
+*.local.json
+.env
+.env.*
+
+# Runtime / OS noise
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Proposal scratch & temporary logs (keep finalized proposal artifacts when used in a research project)
+proposal/tmp/
+*.tmp

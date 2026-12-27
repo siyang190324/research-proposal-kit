@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Offline unit tests for proposal_tools.py."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent.parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+import proposal_tools as pt  # noqa: E402
+
+
+class TestYamlAndPeerResolution(unittest.TestCase):
+    def test_parse_repo_proposal_models_yaml(self) -> None:
+        cfg = pt.load_models_config(REPO_ROOT)
+        self.assertEqual(cfg.get("orchestrator"), "t3-code")
+        self.assertTrue(cfg["peer_selection"]["prefer_different_family"])
+        self.assertGreaterEqual(len(cfg["models"]), 4)
+        self.assertEqual(cfg["models"][0]["model"], "gemini-4-neon")
+        self.assertEqual(cfg["models"][1]["model"], "gpt-6.3-astra")
+
+    def test_resolve_peer_cross_family_and_symmetry(self) -> None:
+        cfg = pt.load_models_config(REPO_ROOT)
+        # When orchestrator is gemini-4-neon -> should pick gpt-6.3-astra
+        r1 = pt.resolve_peer_model(cfg, "antigravity", "gemini-4-neon")
+        self.assertTrue(r1["found"])
+        self.assertEqual(r1["delegateTarget"]["model"], "gpt-6.3-astra")
+        self.assertEqual(r1["selection_reason"], "cross_family_strong")
+
+        # When orchestrator is gpt-6.3-astra -> should pick gemini-4-neon (first different model)
+        r2 = pt.resolve_peer_model(cfg, "codex", "gpt-6.3-astra")
+        self.assertTrue(r2["found"])
+        self.assertEqual(r2["delegateTarget"]["model"], "gemini-4-neon")
+
+        # When first different model is excluded (service_error) -> advances to next different model
+        r3 = pt.resolve_peer_model(cfg, "antigravity", "gemini-4-neon", exclude=["codex/gpt-6.3-astra"])
+        self.assertTrue(r3["found"])
+        self.assertEqual(r3["delegateTarget"]["model"], "claude-opus-5-6")
+
+    def test_resolve_peer_respects_runtime_capabilities_and_disabled_providers(self) -> None:
+        cfg = pt.load_models_config(REPO_ROOT)
+        caps = {
+            "inheritedProviderInstanceId": "antigravity",
+            "inheritedModel": "gemini-4-neon",
+            "providers": [
+                {
+                    "providerInstanceId": "codex",
+                    "driverKind": "codex",
+                    "canRunChildTask": False,
+                    "models": [{"id": "gpt-6.3-astra"}],
+                },
+                {
+                    "providerInstanceId": "claude-step5",
+                    "driverKind": "claudeAgent",
+                    "canRunChildTask": True,
+                    "models": [{"id": "step-5"}],
+                },
+                {
+                    "providerInstanceId": "antigravity",
+                    "driverKind": "antigravity",
+                    "canRunChildTask": True,
+                    "models": [{"id": "gemini-4-neon"}, {"id": "gemini-4-carbon"}],
+                },
+            ],
+        }
+        r = pt.resolve_peer_model(cfg, "antigravity", "gemini-4-neon", capabilities=caps)
+        self.assertTrue(r["found"])
+        # Skips disabled codex & unavailable claudeAgent, avoids same-family carbon, picks step-5!
+        self.assertEqual(r["delegateTarget"]["providerInstanceId"], "claude-step5")
+        self.assertEqual(r["delegateTarget"]["model"], "step-5")
+
+    def test_resolve_peer_local_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shutil.copy2(REPO_ROOT / "proposal-models.yaml", root / "proposal-models.yaml")
+            (root / "proposal-models.local.yaml").write_text(
+                "models:\n"
+                "  - id: custom-peer\n"
+                "    display_name: Custom Peer\n"
+                "    providerInstanceId: custom\n"
+                "    driverKind: codex\n"
+                "    model: custom-reasoning-1\n"
+                "    family: custom\n"
+                "    tier: flagship\n"
+                "    enabled: true\n"
+                "    options: {}\n",
+                encoding="utf-8",
+            )
+            cfg = pt.load_models_config(root)
+            r = pt.resolve_peer_model(cfg, "antigravity", "gemini-4-neon")
+            self.assertTrue(r["found"])
+            self.assertEqual(r["delegateTarget"]["model"], "custom-reasoning-1")
+
+
+class TestEndToEndLifecycle(unittest.TestCase):
+    def _setup_project(self, root: Path) -> None:
+        for fname in ("PROPOSAL_WORKFLOW.md", "RESEARCH_LIFECYCLE.md", "AGENTS.md", "proposal-models.yaml", "README.md"):
+            shutil.copy2(REPO_ROOT / fname, root / fname)
+        shutil.copytree(REPO_ROOT / ".proposal-kit", root / ".proposal-kit")
+
+    def test_full_workflow_and_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._setup_project(root)
+
+            # 1. Init
+            self.assertEqual(pt.main(["init", "--root", str(root), "--title", "Demo Study", "--type", "security"]), 0)
+
+            # 2. Cannot start Phase 2 before Phase 1 user confirmation
+            self.assertNotEqual(
+                pt.main(
+                    [
+                        "record-round",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "S01",
+                        "--round",
+                        "1",
+                        "--verdict",
+                        "ACCEPT",
+                        "--summary",
+                        "premature",
+                    ]
+                ),
+                0,
+            )
+
+            # 3. Phase 1 literature ledger + <=3 rounds feasibility debate
+            (root / "proposal" / "01_literature_ledger.md").write_text(
+                "| L1 | Smith et al., 2026 | Demo Paper | Verified | https://arxiv.org/abs/2601.00001 | Core | Gap |\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                pt.main(
+                    [
+                        "record-round",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "feasibility",
+                        "--round",
+                        "1",
+                        "--verdict",
+                        "REVISE",
+                        "--peer",
+                        "codex/gpt-6.3-astra",
+                        "--summary",
+                        "Need stronger baseline comparison",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                pt.main(
+                    [
+                        "record-round",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "feasibility",
+                        "--round",
+                        "2",
+                        "--verdict",
+                        "CONSENSUS",
+                        "--peer",
+                        "codex/gpt-6.3-astra",
+                        "--summary",
+                        "Consensus reached on Route A",
+                    ]
+                ),
+                0,
+            )
+            # Round 4 must be rejected
+            self.assertNotEqual(
+                pt.main(
+                    [
+                        "record-round",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "feasibility",
+                        "--round",
+                        "4",
+                        "--verdict",
+                        "CONSENSUS",
+                        "--summary",
+                        "overflow",
+                    ]
+                ),
+                0,
+            )
+
+            # 4. User confirms Phase 1
+            self.assertEqual(
+                pt.main(
+                    [
+                        "confirm-feasibility",
+                        "--root",
+                        str(root),
+                        "--verdict",
+                        "GO",
+                        "--route",
+                        "Route A",
+                        "--user-confirmed",
+                    ]
+                ),
+                0,
+            )
+
+            # 5. Section-by-section write, debate, freeze
+            sample_bodies = {
+                "S01": "## 1. 核心叙事与研究问题\n\n本研究回答 RQ1 与 RQ2。\n",
+                "S02": "## 2. 方法论与受控变量\n\n采用三阶段对照协议。\n",
+                "S03": "## 3. 数据集、模型与指标\n\n采用 dev/eval/external 隔离。\n",
+                "S04": "## 4. 分阶段实验路线\n\n包含 Step 0 校准、Step 0.5 摸底探针与 Exp 1 (验证 RQ1/RQ2)。\n",
+                "S05": "## 5. 机理归因与声明边界\n\n开展隐状态分析与声明边界约束。\n",
+                "S06": "## 6. 排期、算力与工程契约\n\nP0-P3 排期，支持断点续跑。\n",
+                "S07": "## 7. 论文结构与术语表草案\n\n### 术语表草案\n- Metric A: primary accuracy.\n",
+                "S08": "## 8. 效度威胁与 T3 交接\n\nL0 通用原语、L1 边界模块、L2 原子切片预拆解。\n",
+            }
+            for sid, fname, _ in pt.SECTIONS:
+                (root / "proposal" / "sections" / fname).write_text(sample_bodies[sid], encoding="utf-8")
+                self.assertEqual(
+                    pt.main(
+                        [
+                            "record-round",
+                            "--root",
+                            str(root),
+                            "--target",
+                            sid,
+                            "--round",
+                            "1",
+                            "--verdict",
+                            "CONSENSUS",
+                            "--peer",
+                            "codex/gpt-6.3-astra",
+                            "--summary",
+                            f"{sid} approved",
+                        ]
+                    ),
+                    0,
+                )
+                self.assertEqual(
+                    pt.main(["freeze-section", "--root", str(root), "--section", sid, "--anchor", f"{sid} frozen"]),
+                    0,
+                )
+
+            # 6. Assemble + Global audit + Strict Check + Export Handoff
+            self.assertEqual(pt.main(["assemble", "--root", str(root)]), 0)
+            self.assertEqual(
+                pt.main(
+                    [
+                        "record-round",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "global_audit",
+                        "--round",
+                        "1",
+                        "--verdict",
+                        "PASS",
+                        "--peer",
+                        "codex/gpt-6.3-astra",
+                        "--summary",
+                        "All cross-section checks passed",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(pt.main(["check", "--root", str(root), "--strict"]), 0)
+            self.assertEqual(pt.main(["export-handoff", "--root", str(root)]), 0)
+
+            handoff = json.loads((root / "proposal" / "handoff_to_t3.json").read_text(encoding="utf-8"))
+            self.assertEqual(handoff["detected_rqs"], ["RQ1", "RQ2"])
+            self.assertIn("Step 0", handoff["detected_stages"])
+            self.assertTrue((root / "proposal" / "GLOSSARY_seed.md").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

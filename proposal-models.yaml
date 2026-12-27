@@ -1,0 +1,87 @@
+# 论文方案生成工作流 · 有序候选模型列表（proposal-models.yaml）
+#
+# 用途：定义“与模型列表中的首个与主控模型不同的模型进行 ≤3 轮交流”的候选顺序与筛选策略。
+# 本地覆盖：如需本机定制且不提交至 Git，可创建同级 `proposal-models.local.yaml`（已被 .gitignore 忽略）。
+# 解析命令：python .proposal-kit/scripts/proposal_tools.py resolve-peer --orchestrator-provider <p> --orchestrator-model <m>
+
+schema_version: "1.0"
+orchestrator: t3-code
+
+peer_selection:
+  # 优先选择跨 Provider / 跨模型家族的首个强推理模型，避免同家族思维盲区；
+  # 若列表中无跨家族可用模型，自动回退至首个不同模型 ID。
+  prefer_different_family: true
+  # 默认跳过纯轻量小模型（tier: lightweight），仅在无高阶模型可用时回退。
+  skip_lightweight_by_default: true
+  # 当 YAML 中无可用匹配项时，是否允许回退到 T3 Code orchestrator_capabilities 返回的实时模型顺序。
+  fallback_to_runtime_capabilities: true
+  # 遇到首选对手模型限流/宕机（service_error）时，是否自动顺延至下一顺位不同模型并向用户透明说明。
+  advance_on_service_error: true
+
+debate_policy:
+  max_rounds_feasibility: 3
+  max_rounds_per_section: 3
+  global_audit_rounds: 1
+  early_stop_on_consensus: true
+  reviewer_role: review
+  reviewer_read_only: true
+  # 同节第 2/3 轮优先通过 t3_thread_send 延续本节审稿线程；新章节强制新开 delegate_task。
+  reuse_thread_within_section: true
+
+# 有序候选模型列表（从上至下扫描，取首个与当前主控模型不同且可用的条目）
+# 可按你自己在 T3 Code 中启用的 Provider/Model 自由增删或调整顺序。
+models:
+  - id: gemini-4-neon
+    display_name: "Gemini 4 Neon (High)"
+    providerInstanceId: antigravity
+    driverKind: antigravity
+    model: gemini-4-neon
+    family: gemini
+    tier: flagship
+    enabled: true
+    options:
+      thought_level: high
+
+  - id: gpt-6.3-astra
+    display_name: "GPT-6.3 Astra (High, Priority)"
+    providerInstanceId: codex
+    driverKind: codex
+    model: gpt-6.3-astra
+    family: gpt
+    tier: flagship
+    enabled: true
+    options:
+      reasoningEffort: high
+      serviceTier: priority
+
+  - id: claude-opus-5-6
+    display_name: "Claude Opus 5.6 (High)"
+    providerInstanceId: claudeAgent
+    driverKind: claudeAgent
+    model: claude-opus-5-6
+    family: claude
+    tier: flagship
+    enabled: true
+    options:
+      effort: high
+
+  - id: step-5
+    display_name: "Step 5"
+    providerInstanceId: claude-step5
+    driverKind: claudeAgent
+    model: step-5
+    family: step
+    tier: flagship
+    enabled: true
+    options: {}
+
+  - id: gemini-4-carbon
+    display_name: "Gemini 4 Carbon (High)"
+    providerInstanceId: antigravity
+    driverKind: antigravity
+    model: gemini-4-carbon
+    family: gemini
+    tier: strong
+    enabled: true
+    options:
+      thought_level: high

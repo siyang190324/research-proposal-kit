@@ -1,0 +1,1163 @@
+#!/usr/bin/env python3
+"""Deterministic CLI toolkit for the Research Proposal Generation Workflow.
+
+Pure Python standard library (zero third-party runtime dependencies).
+Lives under `.proposal-kit/scripts/` so it has 0 namespace collision with
+`t3-agent-workflow-template`'s `.agents/scripts/check_workflow_consistency.py`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+KIT_DIR_NAME = ".proposal-kit"
+PROPOSAL_DIR_NAME = "proposal"
+T3_TEMPLATE_REPO = "https://github.com/siyang190324/t3-agent-workflow-template"
+PAPER_KIT_REPO = "https://github.com/siyang190324/paper-writing-kit"
+
+SECTIONS: list[tuple[str, str, str]] = [
+    ("S01", "S01_narrative_and_rqs.md", "1. 核心叙事、问题定位与研究问题"),
+    ("S02", "S02_methodology_and_variables.md", "2. 方法论、实验范式与受控变量设计"),
+    ("S03", "S03_benchmarks_models_metrics.md", "3. 数据集、模型选型、指标体系与统计口径"),
+    ("S04", "S04_phased_experiments.md", "4. 分阶段详细实验路线图与量化门禁"),
+    ("S05", "S05_mechanism_and_implications.md", "5. 深度机理归因、防御/工程启示与声明边界"),
+    ("S06", "S06_schedule_budget_engineering.md", "6. 执行排期、算力预算、防污染工程契约与回退预案"),
+    ("S07", "S07_paper_blueprint_and_glossary.md", "7. 预期论文结构、核心图表清单与术语表草案"),
+    ("S08", "S08_threats_and_t3_handoff.md", "8. 效度威胁、审稿人预判 Q&A 与下游 T3 工作流交接区"),
+]
+SECTION_MAP = {sid: (fname, title) for sid, fname, title in SECTIONS}
+
+VALID_RESEARCH_TYPES = ("security", "empirical", "method", "benchmark")
+VALID_CONFIRM_MODES = ("milestone", "per_section")
+VALID_FEASIBILITY_VERDICTS = ("GO", "CONDITIONAL_GO", "NO_GO")
+VALID_ROUND_VERDICTS = {
+    "ACCEPT",
+    "REVISE",
+    "REJECT",
+    "CONSENSUS",
+    "DISPUTED",
+    "PASS",
+    "PASS_WITH_FIXES",
+    "BLOCK",
+}
+
+SECRET_PATTERNS = [
+    re.compile(r"ghp_[A-Za-z0-9]{20,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"sk-[A-Za-z0-9]{20,}"),
+    re.compile(r"SMTP_PASSWORD\s*=\s*[\"'][^\"']{6,}[\"']"),
+    re.compile(r"ak-[a-zA-Z0-9]{16,}"),
+]
+
+UNRESOLVED_PLACEHOLDER_PATTERNS = [
+    re.compile(r"\bTBD\b"),
+    re.compile(r"\bTODO\b"),
+    re.compile(r"<(?:原文记录|关键词|例如|路线简称|一句话|作者与年份|Title|Venue|具体)[^>]*>"),
+]
+
+
+def _utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+# ---------------------------------------------------------------------------
+# Minimal, dependency-free YAML parser (uses PyYAML if available, else stdlib)
+# ---------------------------------------------------------------------------
+
+
+def _parse_scalar(raw: str) -> Any:
+    val = raw.strip()
+    if not val:
+        return ""
+    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+        return val[1:-1]
+    low = val.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low in ("null", "none", "~"):
+        return None
+    if val == "{}":
+        return {}
+    if val == "[]":
+        return []
+    if re.fullmatch(r"-?\d+", val):
+        return int(val)
+    if re.fullmatch(r"-?\d+\.\d+", val):
+        return float(val)
+    return val
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or line[idx - 1].isspace():
+                return line[:idx].rstrip()
+    return line.rstrip()
+
+
+def _parse_simple_yaml(text: str) -> dict[str, Any]:
+    """Parse structured YAML configs (nested maps + lists of maps/scalars)."""
+    raw_lines: list[tuple[int, str]] = []
+    for raw in text.splitlines():
+        cleaned = _strip_yaml_comment(raw)
+        if not cleaned.strip():
+            continue
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        raw_lines.append((indent, cleaned.strip()))
+
+    def parse_block(index: int, base_indent: int) -> tuple[Any, int]:
+        if index >= len(raw_lines):
+            return {}, index
+        is_list = raw_lines[index][1].startswith("- ")
+        if is_list:
+            items: list[Any] = []
+            while index < len(raw_lines):
+                ind, content = raw_lines[index]
+                if ind < base_indent or not content.startswith("- "):
+                    break
+                if ind > base_indent:
+                    break
+                rest = content[2:].strip()
+                index += 1
+                if ":" in rest and not (rest.startswith('"') or rest.startswith("'")):
+                    k, v = rest.split(":", 1)
+                    item: dict[str, Any] = {}
+                    k = k.strip()
+                    v = v.strip()
+                    if v:
+                        item[k] = _parse_scalar(v)
+                    else:
+                        if index < len(raw_lines) and raw_lines[index][0] > ind:
+                            child, index = parse_block(index, raw_lines[index][0])
+                            item[k] = child
+                        else:
+                            item[k] = {}
+                    while index < len(raw_lines) and raw_lines[index][0] > ind:
+                        sub_ind, sub_content = raw_lines[index]
+                        if sub_content.startswith("- "):
+                            break
+                        sk, sv = sub_content.split(":", 1)
+                        sk = sk.strip()
+                        sv = sv.strip()
+                        index += 1
+                        if sv:
+                            item[sk] = _parse_scalar(sv)
+                        else:
+                            if index < len(raw_lines) and raw_lines[index][0] > sub_ind:
+                                child, index = parse_block(index, raw_lines[index][0])
+                                item[sk] = child
+                            else:
+                                item[sk] = {}
+                    items.append(item)
+                else:
+                    items.append(_parse_scalar(rest))
+            return items, index
+
+        mapping: dict[str, Any] = {}
+        while index < len(raw_lines):
+            ind, content = raw_lines[index]
+            if ind < base_indent:
+                break
+            if ind > base_indent:
+                break
+            if content.startswith("- "):
+                break
+            if ":" not in content:
+                index += 1
+                continue
+            k, v = content.split(":", 1)
+            k = k.strip()
+            v = v.strip()
+            index += 1
+            if v:
+                mapping[k] = _parse_scalar(v)
+            else:
+                if index < len(raw_lines) and raw_lines[index][0] > ind:
+                    child, index = parse_block(index, raw_lines[index][0])
+                    mapping[k] = child
+                else:
+                    mapping[k] = {}
+        return mapping, index
+
+    parsed, _ = parse_block(0, 0)
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def load_yaml_file(path: Path) -> dict[str, Any]:
+    text = path.read_text(encoding="utf-8")
+    try:
+        import yaml  # type: ignore
+
+        loaded = yaml.safe_load(text)
+        return loaded if isinstance(loaded, dict) else {}
+    except ImportError:
+        return _parse_simple_yaml(text)
+
+
+def load_models_config(root: Path) -> dict[str, Any]:
+    base_path = root / "proposal-models.yaml"
+    local_path = root / "proposal-models.local.yaml"
+    cfg: dict[str, Any] = {}
+    if base_path.is_file():
+        cfg = load_yaml_file(base_path)
+    if local_path.is_file():
+        local_cfg = load_yaml_file(local_path)
+        for key, val in local_cfg.items():
+            if isinstance(val, dict) and isinstance(cfg.get(key), dict):
+                merged = dict(cfg[key])
+                merged.update(val)
+                cfg[key] = merged
+            else:
+                cfg[key] = val
+    return cfg
+
+
+# ---------------------------------------------------------------------------
+# Peer reviewer model resolution ("first model different from orchestrator")
+# ---------------------------------------------------------------------------
+
+
+def infer_model_family(model_id: str, provider_id: str = "") -> str:
+    low = model_id.lower()
+    for fam in ("gemini", "gpt", "o1", "o3", "o4", "claude", "step", "deepseek", "qwen", "llama", "grok"):
+        if fam in low:
+            return "gpt" if fam in ("o1", "o3", "o4") else fam
+    return provider_id.lower() or low.split("-")[0]
+
+
+def infer_model_tier(model_id: str, explicit_tier: str | None = None) -> str:
+    if explicit_tier:
+        return explicit_tier.lower()
+    low = model_id.lower()
+    if any(tok in low for tok in ("flash", "mini", "nano", "lite", "haiku", "auto", "small")):
+        return "lightweight"
+    return "flagship"
+
+
+def _capabilities_availability(capabilities: dict[str, Any] | None) -> tuple[dict[str, set[str]], list[dict[str, Any]]]:
+    """Return (provider -> available model ids, runtime ordered model list)."""
+    if not isinstance(capabilities, dict):
+        return {}, []
+    avail: dict[str, set[str]] = {}
+    runtime_list: list[dict[str, Any]] = []
+    for prov in capabilities.get("providers", []):
+        if not isinstance(prov, dict):
+            continue
+        if not prov.get("canRunChildTask", False):
+            continue
+        pid = str(prov.get("providerInstanceId") or "").strip()
+        dk = str(prov.get("driverKind") or pid).strip()
+        models = prov.get("models") or []
+        if not pid or not isinstance(models, list):
+            continue
+        mset: set[str] = set()
+        for m in models:
+            if not isinstance(m, dict) or not m.get("id"):
+                continue
+            mid = str(m["id"]).strip()
+            mset.add(mid)
+            opts: dict[str, Any] = {}
+            for opt in m.get("options") or []:
+                if isinstance(opt, dict) and opt.get("id") and "default" in opt:
+                    opts[str(opt["id"])] = opt["default"]
+            runtime_list.append(
+                {
+                    "id": f"{pid}/{mid}",
+                    "display_name": str(m.get("label") or mid),
+                    "providerInstanceId": pid,
+                    "driverKind": dk,
+                    "model": mid,
+                    "family": infer_model_family(mid, pid),
+                    "tier": infer_model_tier(mid),
+                    "enabled": True,
+                    "options": opts,
+                    "source": "runtime_capabilities",
+                }
+            )
+        if mset:
+            avail[pid] = mset
+    return avail, runtime_list
+
+
+def resolve_peer_model(
+    config: dict[str, Any],
+    orchestrator_provider: str,
+    orchestrator_model: str,
+    capabilities: dict[str, Any] | None = None,
+    exclude: list[str] | None = None,
+    strict_order: bool = False,
+) -> dict[str, Any]:
+    policy = config.get("peer_selection") if isinstance(config.get("peer_selection"), dict) else {}
+    prefer_diff_family = bool(policy.get("prefer_different_family", True)) and not strict_order
+    skip_lightweight = bool(policy.get("skip_lightweight_by_default", True)) and not strict_order
+    fallback_runtime = bool(policy.get("fallback_to_runtime_capabilities", True))
+
+    orch_provider = orchestrator_provider.strip()
+    orch_model = orchestrator_model.strip()
+    orch_family = infer_model_family(orch_model, orch_provider)
+    excluded = {e.strip().lower() for e in (exclude or []) if e.strip()}
+
+    avail_map, runtime_candidates = _capabilities_availability(capabilities)
+
+    yaml_candidates: list[dict[str, Any]] = []
+    for entry in config.get("models") or []:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("enabled") is False:
+            continue
+        pid = str(entry.get("providerInstanceId") or "").strip()
+        mid = str(entry.get("model") or "").strip()
+        if not pid or not mid:
+            continue
+        if avail_map:
+            if pid not in avail_map or mid not in avail_map[pid]:
+                continue
+        yaml_candidates.append(
+            {
+                "id": str(entry.get("id") or f"{pid}/{mid}"),
+                "display_name": str(entry.get("display_name") or mid),
+                "providerInstanceId": pid,
+                "driverKind": str(entry.get("driverKind") or pid),
+                "model": mid,
+                "family": str(entry.get("family") or infer_model_family(mid, pid)).lower(),
+                "tier": infer_model_tier(mid, entry.get("tier")),
+                "enabled": True,
+                "options": entry.get("options") if isinstance(entry.get("options"), dict) else {},
+                "source": "proposal-models.yaml",
+            }
+        )
+
+    def is_different(cand: dict[str, Any]) -> bool:
+        pid = cand["providerInstanceId"]
+        mid = cand["model"]
+        pair_key = f"{pid}/{mid}".lower()
+        if pair_key in excluded or mid.lower() in excluded or cand["id"].lower() in excluded:
+            return False
+        if mid.lower() == orch_model.lower():
+            return False
+        if pid.lower() == orch_provider.lower() and mid.lower() == orch_model.lower():
+            return False
+        return True
+
+    def pick_from(cands: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, str]:
+        eligible = [c for c in cands if is_different(c)]
+        if not eligible:
+            return None, "no_eligible_candidate"
+        if prefer_diff_family and skip_lightweight:
+            for c in eligible:
+                if c["family"] != orch_family and c["tier"] != "lightweight":
+                    return c, "cross_family_strong"
+        if prefer_diff_family:
+            for c in eligible:
+                if c["family"] != orch_family:
+                    return c, "cross_family"
+        if skip_lightweight:
+            for c in eligible:
+                if c["tier"] != "lightweight":
+                    return c, "first_different_strong"
+        return eligible[0], "first_different"
+
+    chosen, reason = pick_from(yaml_candidates)
+    if chosen is None and fallback_runtime and runtime_candidates:
+        chosen, reason = pick_from(runtime_candidates)
+
+    if chosen is None:
+        return {
+            "found": False,
+            "orchestrator": {"providerInstanceId": orch_provider, "model": orch_model, "family": orch_family},
+            "reason": "no_available_different_model",
+            "peer": None,
+            "delegateTarget": None,
+        }
+
+    return {
+        "found": True,
+        "orchestrator": {"providerInstanceId": orch_provider, "model": orch_model, "family": orch_family},
+        "selection_reason": reason,
+        "source": chosen["source"],
+        "peer": chosen,
+        "delegateTarget": {
+            "providerInstanceId": chosen["providerInstanceId"],
+            "driverKind": chosen["driverKind"],
+            "model": chosen["model"],
+            "options": chosen.get("options", {}),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Workspace state management
+# ---------------------------------------------------------------------------
+
+
+def state_path(root: Path) -> Path:
+    return root / PROPOSAL_DIR_NAME / "workflow_state.json"
+
+
+def load_state(root: Path) -> dict[str, Any]:
+    sp = state_path(root)
+    if not sp.is_file():
+        raise FileNotFoundError(
+            f"Missing {sp.as_posix()}. Run 'python .proposal-kit/scripts/proposal_tools.py init' first."
+        )
+    return json.loads(sp.read_text(encoding="utf-8"))
+
+
+def save_state(root: Path, state: dict[str, Any]) -> None:
+    sp = state_path(root)
+    sp.parent.mkdir(parents=True, exist_ok=True)
+    state["updated_at"] = _utc_now()
+    sp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _template_text(root: Path, name: str) -> str:
+    tpl = root / KIT_DIR_NAME / "templates" / name
+    if tpl.is_file():
+        return tpl.read_text(encoding="utf-8")
+    fallback = Path(__file__).resolve().parent.parent / "templates" / name
+    if fallback.is_file():
+        return fallback.read_text(encoding="utf-8")
+    raise FileNotFoundError(f"Template not found: {name}")
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    prop_dir = root / PROPOSAL_DIR_NAME
+    sections_dir = prop_dir / "sections"
+    reviews_dir = prop_dir / "reviews"
+    sections_dir.mkdir(parents=True, exist_ok=True)
+    reviews_dir.mkdir(parents=True, exist_ok=True)
+
+    sp = state_path(root)
+    if sp.exists() and not args.force:
+        print(f"[ERROR] {sp.relative_to(root).as_posix()} already exists. Pass --force to reinitialize.", file=sys.stderr)
+        return 1
+
+    now = _utc_now()
+    sections_state: dict[str, Any] = {}
+    for sid, fname, title in SECTIONS:
+        sections_state[sid] = {
+            "id": sid,
+            "title": title,
+            "file": f"{PROPOSAL_DIR_NAME}/sections/{fname}",
+            "review_file": f"{PROPOSAL_DIR_NAME}/reviews/{sid}.md",
+            "status": "pending",
+            "rounds_used": 0,
+            "max_rounds": 3,
+            "verdict": None,
+            "rounds": [],
+            "frozen_at": None,
+        }
+
+    state: dict[str, Any] = {
+        "schema_version": "1.0",
+        "project_title": args.title,
+        "research_type": args.type,
+        "confirm_mode": args.mode,
+        "phase": "phase0_intake",
+        "created_at": now,
+        "updated_at": now,
+        "orchestrator": None,
+        "selected_peer": None,
+        "feasibility": {
+            "status": "pending",
+            "verdict": None,
+            "selected_route": None,
+            "user_confirmed": False,
+            "confirmed_at": None,
+            "rounds_used": 0,
+            "max_rounds": 3,
+            "rounds": [],
+            "review_file": f"{PROPOSAL_DIR_NAME}/reviews/phase1_feasibility.md",
+        },
+        "sections": sections_state,
+        "global_audit": {
+            "status": "pending",
+            "rounds_used": 0,
+            "max_rounds": 1,
+            "verdict": None,
+            "rounds": [],
+            "review_file": f"{PROPOSAL_DIR_NAME}/reviews/phase3_global_audit.md",
+        },
+        "assembled_file": None,
+        "handoff_exported_at": None,
+    }
+    save_state(root, state)
+
+    files_to_seed = [
+        (prop_dir / "00_intake.md", _template_text(root, "00_intake.md")),
+        (prop_dir / "01_feasibility_report.md", _template_text(root, "01_feasibility_report.md")),
+        (
+            prop_dir / "01_literature_ledger.md",
+            "# Phase 1：核验文献账本（01_literature_ledger.md）\n\n"
+            "> 仅记录通过外部检索核验的真实文献；禁止将 `Unverified` 记忆文献作为可行性判定核心依据。\n\n"
+            "| 编号 | 作者与年份 | 题目与来源（顶会/arXiv） | 核验状态 | 核验链接 | 核心结论 | 与本方向差异/撞车风险 |\n"
+            "| --- | --- | --- | --- | --- | --- | --- |\n",
+        ),
+        (
+            prop_dir / "02_global_contract.md",
+            f"# Phase 2：跨节冻结锚点账本（02_global_contract.md）\n\n"
+            f"- **暂定标题**：{args.title}\n"
+            f"- **研究类型适配器**：`{args.type}`\n"
+            f"- **确认节奏**：`{args.mode}`\n\n"
+            "## 已冻结锚点（逐节追加，后续章节只读遵守）\n",
+        ),
+    ]
+    for path, content in files_to_seed:
+        if not path.exists() or args.force:
+            path.write_text(content, encoding="utf-8")
+
+    print(f"INITIALIZED: {prop_dir.relative_to(root).as_posix()} (title='{args.title}', type='{args.type}')")
+    return 0
+
+
+def cmd_resolve_peer(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    cfg = load_models_config(root)
+    caps: dict[str, Any] | None = None
+    if args.capabilities_json:
+        if args.capabilities_json == "-":
+            raw = sys.stdin.read()
+        else:
+            raw = Path(args.capabilities_json).read_text(encoding="utf-8")
+        caps = json.loads(raw)
+
+    orch_provider = args.orchestrator_provider or (caps.get("inheritedProviderInstanceId", "") if caps else "")
+    orch_model = args.orchestrator_model or (caps.get("inheritedModel", "") if caps else "")
+    if not orch_model:
+        print("[ERROR] Must provide --orchestrator-model or --capabilities-json with inheritedModel.", file=sys.stderr)
+        return 1
+
+    result = resolve_peer_model(
+        cfg,
+        orchestrator_provider=orch_provider,
+        orchestrator_model=orch_model,
+        capabilities=caps,
+        exclude=args.exclude or [],
+        strict_order=args.strict_order,
+    )
+
+    if args.save_state and state_path(root).is_file() and result["found"]:
+        st = load_state(root)
+        st["orchestrator"] = result["orchestrator"]
+        st["selected_peer"] = result["delegateTarget"]
+        save_state(root, st)
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        if not result["found"]:
+            print(f"[ERROR] No available different peer model found (orchestrator={orch_provider}/{orch_model}).", file=sys.stderr)
+            return 2
+        dtgt = result["delegateTarget"]
+        print(f"ORCHESTRATOR: {orch_provider}/{orch_model}")
+        print(
+            f"PEER_MODEL:   {dtgt['providerInstanceId']}/{dtgt['model']} "
+            f"(driver={dtgt['driverKind']}, reason={result['selection_reason']}, source={result['source']})"
+        )
+        print(f"DELEGATE_TARGET: {json.dumps(dtgt, ensure_ascii=False)}")
+    return 0 if result["found"] else 2
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    st = load_state(root)
+    feas = st["feasibility"]
+    ga = st["global_audit"]
+
+    print(f"Project: {st['project_title']} | Type: {st['research_type']} | Phase: {st['phase']}")
+    if st.get("selected_peer"):
+        sp = st["selected_peer"]
+        print(f"Peer Reviewer: {sp.get('providerInstanceId')}/{sp.get('model')}")
+    print(
+        f"Phase 1 Feasibility: status={feas['status']} verdict={feas['verdict']} "
+        f"rounds={feas['rounds_used']}/{feas['max_rounds']} user_confirmed={feas['user_confirmed']}"
+    )
+    print("Phase 2 Sections:")
+    for sid, _, title in SECTIONS:
+        sec = st["sections"][sid]
+        exists = (root / sec["file"]).is_file()
+        mark = "FILE" if exists else "----"
+        print(
+            f"  {sid} [{sec['status']:11s}] rounds={sec['rounds_used']}/{sec['max_rounds']} "
+            f"verdict={str(sec['verdict']):9s} ({mark}) {title}"
+        )
+    print(
+        f"Phase 3 Global Audit: status={ga['status']} rounds={ga['rounds_used']}/{ga['max_rounds']} "
+        f"verdict={ga['verdict']} assembled={st.get('assembled_file')}"
+    )
+    return 0
+
+
+def cmd_record_round(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    st = load_state(root)
+    target = args.target
+    rnd = args.round
+    verdict = args.verdict.upper()
+
+    if verdict not in VALID_ROUND_VERDICTS:
+        print(f"[ERROR] Invalid verdict '{verdict}'. Valid: {sorted(VALID_ROUND_VERDICTS)}", file=sys.stderr)
+        return 1
+
+    if target == "feasibility":
+        bucket = st["feasibility"]
+        if st["phase"] == "phase0_intake":
+            st["phase"] = "phase1_feasibility"
+    elif target == "global_audit":
+        bucket = st["global_audit"]
+        st["phase"] = "phase3_global_audit"
+    elif target in st["sections"]:
+        if not st["feasibility"].get("user_confirmed"):
+            print(
+                "[ERROR] Hard Gate 1 blocked: Phase 1 feasibility must be confirmed by the user "
+                "('confirm-feasibility --user-confirmed') before Phase 2 section debates.",
+                file=sys.stderr,
+            )
+            return 1
+        bucket = st["sections"][target]
+        st["phase"] = "phase2_sections"
+    else:
+        print(f"[ERROR] Unknown target '{target}'. Use 'feasibility', 'global_audit', or S01..S08.", file=sys.stderr)
+        return 1
+
+    max_rounds = int(bucket["max_rounds"])
+    if rnd < 1 or rnd > max_rounds:
+        print(f"[ERROR] Round {rnd} out of allowed bounds [1, {max_rounds}] for '{target}'.", file=sys.stderr)
+        return 1
+
+    entry = {
+        "round": rnd,
+        "verdict": verdict,
+        "peer": args.peer or "",
+        "summary": args.summary,
+        "recorded_at": _utc_now(),
+    }
+    rounds = [r for r in bucket.get("rounds", []) if r.get("round") != rnd]
+    rounds.append(entry)
+    rounds.sort(key=lambda r: r["round"])
+    bucket["rounds"] = rounds
+    bucket["rounds_used"] = len(rounds)
+    bucket["verdict"] = verdict if target != "feasibility" else bucket.get("verdict")
+    if bucket.get("status") == "pending":
+        bucket["status"] = "in_review"
+    if target == "global_audit" and verdict in ("PASS", "PASS_WITH_FIXES"):
+        bucket["status"] = "completed"
+
+    save_state(root, st)
+
+    review_path = root / bucket["review_file"]
+    review_path.parent.mkdir(parents=True, exist_ok=True)
+    header = f"# 跨模型辩论摘要：{target}\n\n" if not review_path.exists() else ""
+    block = (
+        f"## Round {rnd}/{max_rounds}（{entry['recorded_at']}）\n"
+        f"- **对手模型**：`{entry['peer'] or 'unspecified'}`\n"
+        f"- **立场结论**：`{verdict}`\n"
+        f"- **核心摘要**：{args.summary}\n\n"
+    )
+    with review_path.open("a", encoding="utf-8") as fh:
+        fh.write(header + block)
+
+    print(f"RECORDED: {target} round {rnd}/{max_rounds} verdict={verdict}")
+    return 0
+
+
+def cmd_confirm_feasibility(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    st = load_state(root)
+    verdict = args.verdict.upper()
+    if verdict not in VALID_FEASIBILITY_VERDICTS:
+        print(f"[ERROR] Invalid feasibility verdict '{verdict}'.", file=sys.stderr)
+        return 1
+
+    feas = st["feasibility"]
+    if feas["rounds_used"] < 1 and not args.allow_zero_rounds:
+        print(
+            "[ERROR] Phase 1 requires at least 1 cross-model debate round before confirmation "
+            "(record via 'record-round --target feasibility ...').",
+            file=sys.stderr,
+        )
+        return 1
+
+    feas["verdict"] = verdict
+    feas["selected_route"] = args.route
+    if verdict == "NO_GO":
+        feas["status"] = "closed_no_go"
+        feas["user_confirmed"] = bool(args.user_confirmed)
+        feas["confirmed_at"] = _utc_now() if args.user_confirmed else None
+        st["phase"] = "closed_no_go"
+    else:
+        feas["user_confirmed"] = bool(args.user_confirmed)
+        if args.user_confirmed:
+            feas["status"] = "confirmed"
+            feas["confirmed_at"] = _utc_now()
+            st["phase"] = "phase2_sections"
+        else:
+            feas["status"] = "awaiting_user_confirmation"
+            st["phase"] = "phase1_feasibility"
+
+    save_state(root, st)
+    print(f"FEASIBILITY_UPDATED: verdict={verdict}, user_confirmed={feas['user_confirmed']}, phase={st['phase']}")
+    return 0
+
+
+def cmd_freeze_section(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    st = load_state(root)
+    sid = args.section.upper()
+    if sid not in st["sections"]:
+        print(f"[ERROR] Unknown section '{sid}'. Valid: {list(SECTION_MAP)}", file=sys.stderr)
+        return 1
+    if not st["feasibility"].get("user_confirmed") or st["feasibility"].get("verdict") == "NO_GO":
+        print("[ERROR] Cannot freeze Phase 2 section before Phase 1 GO/CONDITIONAL_GO user confirmation.", file=sys.stderr)
+        return 1
+
+    sec = st["sections"][sid]
+    sec_file = root / sec["file"]
+    if not sec_file.is_file() or not sec_file.read_text(encoding="utf-8").strip():
+        print(f"[ERROR] Section file missing or empty: {sec['file']}", file=sys.stderr)
+        return 1
+    if sec["rounds_used"] < 1 and not args.allow_zero_rounds:
+        print(
+            f"[ERROR] Section {sid} has 0 recorded cross-model debate rounds. "
+            f"Run 'record-round --target {sid} ...' first.",
+            file=sys.stderr,
+        )
+        return 1
+
+    sec["status"] = "frozen"
+    sec["verdict"] = args.verdict.upper()
+    sec["frozen_at"] = _utc_now()
+
+    all_frozen = all(st["sections"][k]["status"] == "frozen" for k in SECTION_MAP)
+    if all_frozen:
+        st["phase"] = "phase3_global_audit"
+    save_state(root, st)
+
+    if args.anchor:
+        contract_path = root / PROPOSAL_DIR_NAME / "02_global_contract.md"
+        with contract_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"\n### {sid}（冻结于 {sec['frozen_at']}）\n")
+            for a in args.anchor:
+                fh.write(f"- {a}\n")
+
+    print(f"SECTION_FROZEN: {sid} (rounds={sec['rounds_used']}/{sec['max_rounds']}, all_frozen={all_frozen})")
+    return 0
+
+
+def cmd_assemble(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    st = load_state(root)
+
+    missing_or_unfrozen: list[str] = []
+    parts: list[str] = []
+    for sid, fname, title in SECTIONS:
+        sec = st["sections"][sid]
+        sec_path = root / sec["file"]
+        if not sec_path.is_file() or not sec_path.read_text(encoding="utf-8").strip():
+            missing_or_unfrozen.append(f"{sid} (missing file {sec['file']})")
+            continue
+        if not args.allow_partial and sec["status"] != "frozen":
+            missing_or_unfrozen.append(f"{sid} (status={sec['status']})")
+            continue
+        body = sec_path.read_text(encoding="utf-8").strip()
+        if not re.match(r"^#{1,2}\s+", body):
+            body = f"## {title}\n\n{body}"
+        parts.append(body)
+
+    if missing_or_unfrozen and not args.allow_partial:
+        print("[ERROR] Cannot assemble final research_design.md; incomplete sections:", file=sys.stderr)
+        for item in missing_or_unfrozen:
+            print(f"  - {item}", file=sys.stderr)
+        return 1
+
+    out_path = root / args.output
+    peer = st.get("selected_peer") or {}
+    peer_label = f"{peer.get('providerInstanceId', '?')}/{peer.get('model', '?')}" if peer else "N/A"
+    feas = st["feasibility"]
+    header = (
+        f"# {st['project_title']}\n\n"
+        f"> **版本状态**：`{args.version}` ｜ **生成时间**：`{_utc_now()}` ｜ **研究类型**：`{st['research_type']}`  \n"
+        f"> **方案生成流程**：`research-proposal-kit`（Phase 1 可行性判定 `{feas.get('verdict')}` / 选定路线 `{feas.get('selected_route') or 'N/A'}`；"
+        f"对手审稿模型 `{peer_label}`；逐节独立协商 ≤3 轮）  \n"
+        f"> **下游衔接**：实验阶段交由 `t3-agent-workflow-template` 按本文件与 `proposal/handoff_to_t3.json` 执行；"
+        f"论文写作交由 `paper-writing-kit` 按 `proposal/GLOSSARY_seed.md` 与实验统计账本执行。\n\n"
+        "---\n\n"
+    )
+    out_path.write_text(header + "\n\n---\n\n".join(parts) + "\n", encoding="utf-8")
+
+    st["assembled_file"] = out_path.relative_to(root).as_posix()
+    save_state(root, st)
+    print(f"ASSEMBLED: {st['assembled_file']} ({len(parts)}/{len(SECTIONS)} sections)")
+    return 0
+
+
+def _check_markdown_fences(text: str, rel: str) -> list[str]:
+    errs: list[str] = []
+    open_len: int | None = None
+    open_line = 0
+    for idx, line in enumerate(text.splitlines(), start=1):
+        m = re.match(r"^\s*(`{3,})(.*)$", line)
+        if not m:
+            continue
+        ticks, rest = m.group(1), m.group(2).strip()
+        if open_len is None:
+            open_len = len(ticks)
+            open_line = idx
+        elif len(ticks) >= open_len and not rest:
+            open_len = None
+    if open_len is not None:
+        errs.append(f"{rel}: unclosed Markdown code fence opened at line {open_line}")
+    return errs
+
+
+def check_workspace(root: Path, strict: bool = False) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    # 1. Kit integrity checks (when kit files are present in workspace)
+    required_kit_files = [
+        "PROPOSAL_WORKFLOW.md",
+        "RESEARCH_LIFECYCLE.md",
+        "proposal-models.yaml",
+        f"{KIT_DIR_NAME}/templates/00_intake.md",
+        f"{KIT_DIR_NAME}/templates/01_feasibility_report.md",
+        f"{KIT_DIR_NAME}/templates/02_section_blueprint.md",
+        f"{KIT_DIR_NAME}/templates/03_debate_prompts.md",
+        f"{KIT_DIR_NAME}/templates/04_handoff_to_t3.md",
+        f"{KIT_DIR_NAME}/templates/05_glossary_seed.md",
+        f"{KIT_DIR_NAME}/scripts/proposal_tools.py",
+    ]
+    for rel in required_kit_files:
+        p = root / rel
+        if not p.is_file():
+            errors.append(f"Missing required kit file: {rel}")
+
+    # Validate proposal-models.yaml schema
+    cfg = load_models_config(root)
+    models = cfg.get("models")
+    if not isinstance(models, list) or not models:
+        errors.append("proposal-models.yaml: 'models' must be a non-empty ordered list")
+    else:
+        for idx, item in enumerate(models):
+            if not isinstance(item, dict):
+                errors.append(f"proposal-models.yaml: models[{idx}] must be a mapping")
+                continue
+            for f in ("providerInstanceId", "driverKind", "model"):
+                if not item.get(f):
+                    errors.append(f"proposal-models.yaml: models[{idx}] missing required field '{f}'")
+
+    # Check Markdown fences and secret hygiene across kit files
+    for md_path in [root / "README.md", root / "PROPOSAL_WORKFLOW.md", root / "RESEARCH_LIFECYCLE.md", root / "AGENTS.md"]:
+        if md_path.is_file():
+            txt = md_path.read_text(encoding="utf-8")
+            rel = md_path.relative_to(root).as_posix()
+            errors.extend(_check_markdown_fences(txt, rel))
+            for pat in SECRET_PATTERNS:
+                if pat.search(txt):
+                    errors.append(f"Potential plaintext secret in {rel}")
+
+    tpl_dir = root / KIT_DIR_NAME / "templates"
+    if tpl_dir.is_dir():
+        for tpl in sorted(tpl_dir.glob("*.md")):
+            txt = tpl.read_text(encoding="utf-8")
+            rel = tpl.relative_to(root).as_posix()
+            errors.extend(_check_markdown_fences(txt, rel))
+            for pat in SECRET_PATTERNS:
+                if pat.search(txt):
+                    errors.append(f"Potential plaintext secret in {rel}")
+
+    # Ensure zero leak into t3-agent-workflow-template's .agents/ namespace
+    for forbidden in (
+        root / ".agents" / "scripts" / "proposal_tools.py",
+        root / ".agents" / "skills" / "research-proposal-workflow",
+    ):
+        if forbidden.exists():
+            errors.append(
+                f"Namespace collision risk: {forbidden.relative_to(root).as_posix()} should stay under '{KIT_DIR_NAME}/'"
+            )
+
+    # 2. Project proposal state checks (only when proposal/workflow_state.json exists)
+    sp = state_path(root)
+    if sp.is_file():
+        try:
+            st = json.loads(sp.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"Invalid JSON in proposal/workflow_state.json: {exc}")
+            return errors, warnings
+
+        feas = st.get("feasibility", {})
+        if int(feas.get("rounds_used", 0)) > int(feas.get("max_rounds", 3)):
+            errors.append(f"Phase 1 feasibility exceeded max rounds: {feas.get('rounds_used')}/{feas.get('max_rounds')}")
+
+        # Literature ledger check once feasibility has started
+        ledger = root / PROPOSAL_DIR_NAME / "01_literature_ledger.md"
+        if feas.get("rounds_used", 0) > 0 or feas.get("user_confirmed"):
+            if not ledger.is_file():
+                errors.append("Missing proposal/01_literature_ledger.md")
+            else:
+                ltxt = ledger.read_text(encoding="utf-8")
+                has_verified = bool(re.search(r"\bVerified\b", ltxt)) and bool(
+                    re.search(r"https?://|arXiv:|10\.\d{4,9}/", ltxt, re.IGNORECASE)
+                )
+                if not has_verified:
+                    warnings.append(
+                        "proposal/01_literature_ledger.md has no Verified literature entry with URL/arXiv/DOI"
+                    )
+
+        # Check section round limits & gate ordering
+        any_phase2_activity = False
+        for sid, _, _ in SECTIONS:
+            sec = st.get("sections", {}).get(sid, {})
+            r_used = int(sec.get("rounds_used", 0))
+            r_max = int(sec.get("max_rounds", 3))
+            if r_used > r_max:
+                errors.append(f"Section {sid} exceeded max debate rounds: {r_used}/{r_max}")
+            if r_used > 0 or sec.get("status") != "pending":
+                any_phase2_activity = True
+        if any_phase2_activity and not feas.get("user_confirmed"):
+            errors.append("Phase 2 section activity recorded without Phase 1 user_confirmed=true")
+
+        ga = st.get("global_audit", {})
+        if int(ga.get("rounds_used", 0)) > int(ga.get("max_rounds", 1)):
+            errors.append(f"Phase 3 global_audit exceeded max rounds: {ga.get('rounds_used')}/{ga.get('max_rounds')}")
+
+        # Assembled research_design.md checks
+        assembled_rel = st.get("assembled_file")
+        if assembled_rel:
+            assembled_path = root / assembled_rel
+            if not assembled_path.is_file():
+                errors.append(f"Assembled file declared in state but missing on disk: {assembled_rel}")
+            else:
+                dtxt = assembled_path.read_text(encoding="utf-8")
+                errors.extend(_check_markdown_fences(dtxt, assembled_rel))
+                for pat in UNRESOLVED_PLACEHOLDER_PATTERNS:
+                    m = pat.search(dtxt)
+                    if m:
+                        warnings.append(f"{assembled_rel}: unresolved placeholder '{m.group(0)}' detected")
+                rqs = sorted(set(re.findall(r"\bRQ\d+\b", dtxt)))
+                if not rqs:
+                    warnings.append(f"{assembled_rel}: no RQ identifiers (RQ1, RQ2, ...) found")
+                if "Step 0" not in dtxt and "Exp 0" not in dtxt:
+                    warnings.append(f"{assembled_rel}: missing calibration baseline stage (Step 0 / Exp 0)")
+                if "L0" not in dtxt or "L1" not in dtxt:
+                    warnings.append(f"{assembled_rel}: missing downstream T3 L0/L1/L2 handoff stratification")
+
+    if strict and warnings:
+        errors.extend(warnings)
+        warnings = []
+
+    return errors, warnings
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    errors, warnings = check_workspace(root, strict=args.strict)
+    for w in warnings:
+        print(f"[WARN] {w}")
+    for e in errors:
+        print(f"[ERROR] {e}", file=sys.stderr)
+    if errors:
+        print(f"PROPOSAL_CHECK_FAILED: {len(errors)} error(s), {len(warnings)} warning(s)", file=sys.stderr)
+        return 1
+    print(f"PROPOSAL_CHECK_PASSED: 0 errors, {len(warnings)} warning(s)")
+    return 0
+
+
+def cmd_export_handoff(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    st = load_state(root)
+    assembled_rel = st.get("assembled_file") or "research_design.md"
+    assembled_path = root / assembled_rel
+    design_text = assembled_path.read_text(encoding="utf-8") if assembled_path.is_file() else ""
+
+    rqs = sorted(set(re.findall(r"\bRQ\d+\b", design_text)), key=lambda x: int(x[2:]))
+    exps = sorted(
+        set(re.findall(r"\b(?:Step\s*0\.5|Step\s*\d+|Exp\s*\d+)\b", design_text)),
+    )
+
+    handoff = {
+        "schema_version": "1.0",
+        "generated_at": _utc_now(),
+        "source_workflow": "research-proposal-kit",
+        "target_experiment_workflow": T3_TEMPLATE_REPO,
+        "target_paper_workflow": PAPER_KIT_REPO,
+        "project_title": st["project_title"],
+        "research_type": st["research_type"],
+        "design_document": assembled_rel,
+        "feasibility_verdict": st["feasibility"].get("verdict"),
+        "selected_route": st["feasibility"].get("selected_route"),
+        "peer_reviewer_used": st.get("selected_peer"),
+        "global_audit_verdict": st["global_audit"].get("verdict"),
+        "detected_rqs": rqs,
+        "detected_stages": exps,
+        "t3_execution_gates": {
+            "require_step0_calibration": True,
+            "require_step0_5_sanity_probe_human_gate": True,
+            "require_preflight_benchmark": True,
+            "require_resume_idempotency": True,
+            "forbid_executor_design_doc_edits": True,
+            "forbid_llm_polling_for_long_runs": True,
+            "offline_scripts_no_top_level_torch": True,
+            "shell_scripts_lf_only": True,
+        },
+        "recommended_first_actions": [
+            "安装 t3-agent-workflow-template 至项目根目录（AGENTS.md, GEMINI.md, .agents/）并运行 python .agents/scripts/check_workflow_consistency.py --strict-crlf",
+            "按 research_design.md 第 8 节 L0/L1/L2 预拆解表创建物理独立的 L0 纯通用原语与 L1 编排骨架",
+            "在远程 GPU 上先跑 Step 0（基准校准）与 Step 0.5（小样本摸底探针），经人工拍板后再启动全量 P0 实验",
+        ],
+        "paper_handoff": {
+            "glossary_seed": f"{PROPOSAL_DIR_NAME}/GLOSSARY_seed.md",
+            "expected_master_ledger_dir": "analysis/",
+        },
+    }
+
+    handoff_path = root / PROPOSAL_DIR_NAME / "handoff_to_t3.json"
+    handoff_path.write_text(json.dumps(handoff, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    glossary_seed_path = root / PROPOSAL_DIR_NAME / "GLOSSARY_seed.md"
+    s07_path = root / st["sections"]["S07"]["file"]
+    if not glossary_seed_path.exists() or args.force:
+        base_glossary = _template_text(root, "05_glossary_seed.md")
+        if s07_path.is_file():
+            s07_text = s07_path.read_text(encoding="utf-8")
+            m = re.search(r"(^###?.*术语.*$[\s\S]*)", s07_text, re.MULTILINE)
+            if m:
+                base_glossary = (
+                    base_glossary.rstrip()
+                    + "\n\n---\n\n## Extracted Draft from S07\n\n"
+                    + m.group(1).strip()
+                    + "\n"
+                )
+        glossary_seed_path.write_text(base_glossary, encoding="utf-8")
+
+    st["handoff_exported_at"] = _utc_now()
+    save_state(root, st)
+    print(f"EXPORTED: {handoff_path.relative_to(root).as_posix()} & {glossary_seed_path.relative_to(root).as_posix()}")
+    return 0
+
+
+def cmd_bootstrap_downstream(args: argparse.Namespace) -> int:
+    if args.stage == "experiment":
+        print(
+            "=== Stage 2: 接入 t3-agent-workflow-template（与 .proposal-kit/ 零冲突）===\n"
+            "Windows (PowerShell):\n"
+            '  $tmp = Join-Path $env:TEMP "t3-workflow-tmp"\n'
+            "  if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }\n"
+            f"  git -c core.longpaths=true clone --depth 1 {T3_TEMPLATE_REPO}.git $tmp\n"
+            '  Copy-Item "$tmp\\AGENTS.md", "$tmp\\GEMINI.md" -Destination . -Force\n'
+            '  Copy-Item "$tmp\\.agents" -Destination . -Recurse -Force\n'
+            "  Remove-Item -Recurse -Force $tmp\n"
+            "  python .agents\\scripts\\check_workflow_consistency.py --strict-crlf\n"
+        )
+    else:
+        print(
+            "=== Stage 3: 接入 paper-writing-kit（推荐在独立论文仓库双仓隔离接入）===\n"
+            "Bash / PowerShell:\n"
+            f"  git remote add kit {PAPER_KIT_REPO}.git\n"
+            "  git remote set-url --push kit DISABLED\n"
+            "  git fetch kit\n"
+            "  git checkout kit/main -- AGENTS.md paper-agents.yaml GLOSSARY.md README.md\n"
+            "  # 将 proposal/GLOSSARY_seed.md 合并至论文仓库 GLOSSARY.md，并将上述 kit 文件写入 .git/info/exclude\n"
+        )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Research Proposal Generation Workflow CLI toolkit.")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Initialize proposal/ workspace and state machine.")
+    p_init.add_argument("--root", default=".", help="Project root directory")
+    p_init.add_argument("--title", default="Untitled Research Proposal", help="Tentative research title")
+    p_init.add_argument("--type", choices=VALID_RESEARCH_TYPES, default="empirical", help="Research type adapter")
+    p_init.add_argument("--mode", choices=VALID_CONFIRM_MODES, default="milestone", help="User confirmation cadence")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing state/templates")
+    p_init.set_defaults(func=cmd_init)
+
+    p_peer = sub.add_parser("resolve-peer", help="Resolve the first available model different from orchestrator.")
+    p_peer.add_argument("--root", default=".", help="Project root directory")
+    p_peer.add_argument("--orchestrator-provider", default="", help="Current orchestrator providerInstanceId")
+    p_peer.add_argument("--orchestrator-model", default="", help="Current orchestrator model id")
+    p_peer.add_argument("--capabilities-json", default="", help="Optional orchestrator_capabilities JSON path or '-'")
+    p_peer.add_argument("--exclude", action="append", default=[], help="Model or provider/model to skip (repeatable)")
+    p_peer.add_argument("--strict-order", action="store_true", help="Pick literally first different enabled model")
+    p_peer.add_argument("--save-state", action="store_true", help="Persist selected peer into workflow_state.json")
+    p_peer.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_peer.set_defaults(func=cmd_resolve_peer)
+
+    p_status = sub.add_parser("status", help="Show workflow progress dashboard.")
+    p_status.add_argument("--root", default=".", help="Project root directory")
+    p_status.set_defaults(func=cmd_status)
+
+    p_rec = sub.add_parser("record-round", help="Record one cross-model debate round (hard cap <= 3).")
+    p_rec.add_argument("--root", default=".", help="Project root directory")
+    p_rec.add_argument("--target", required=True, help="feasibility | global_audit | S01..S08")
+    p_rec.add_argument("--round", type=int, required=True, help="Round number (1..3, or 1 for global_audit)")
+    p_rec.add_argument("--verdict", required=True, help="ACCEPT|REVISE|REJECT|CONSENSUS|DISPUTED|PASS|PASS_WITH_FIXES|BLOCK")
+    p_rec.add_argument("--peer", default="", help="Peer model identifier")
+    p_rec.add_argument("--summary", required=True, help="Compact summary of debate round")
+    p_rec.set_defaults(func=cmd_record_round)
+
+    p_conf = sub.add_parser("confirm-feasibility", help="Record Phase 1 verdict and Hard Gate 1 user confirmation.")
+    p_conf.add_argument("--root", default=".", help="Project root directory")
+    p_conf.add_argument("--verdict", choices=VALID_FEASIBILITY_VERDICTS, required=True)
+    p_conf.add_argument("--route", default="", help="Selected candidate route name")
+    p_conf.add_argument("--user-confirmed", action="store_true", help="User explicitly approved proceeding")
+    p_conf.add_argument("--allow-zero-rounds", action="store_true", help="Bypass >=1 debate round requirement")
+    p_conf.set_defaults(func=cmd_confirm_feasibility)
+
+    p_frz = sub.add_parser("freeze-section", help="Freeze a finalized Phase 2 section and append contract anchors.")
+    p_frz.add_argument("--root", default=".", help="Project root directory")
+    p_frz.add_argument("--section", required=True, help="S01..S08")
+    p_frz.add_argument("--verdict", default="CONSENSUS", help="Final section verdict (CONSENSUS/DISPUTED/ACCEPTED)")
+    p_frz.add_argument("--anchor", action="append", default=[], help="Anchor line to append to 02_global_contract.md")
+    p_frz.add_argument("--allow-zero-rounds", action="store_true", help="Bypass >=1 debate round requirement")
+    p_frz.set_defaults(func=cmd_freeze_section)
+
+    p_asm = sub.add_parser("assemble", help="Assemble finalized sections into research_design.md.")
+    p_asm.add_argument("--root", default=".", help="Project root directory")
+    p_asm.add_argument("--output", default="research_design.md", help="Output markdown path relative to root")
+    p_asm.add_argument("--version", default="v1.0", help="Document version tag")
+    p_asm.add_argument("--allow-partial", action="store_true", help="Allow assembling unfrozen/partial sections")
+    p_asm.set_defaults(func=cmd_assemble)
+
+    p_chk = sub.add_parser("check", help="Run deterministic consistency and hygiene checks.")
+    p_chk.add_argument("--root", default=".", help="Project root directory")
+    p_chk.add_argument("--strict", action="store_true", help="Treat warnings as errors")
+    p_chk.set_defaults(func=cmd_check)
+
+    p_exp = sub.add_parser("export-handoff", help="Export handoff_to_t3.json and GLOSSARY_seed.md.")
+    p_exp.add_argument("--root", default=".", help="Project root directory")
+    p_exp.add_argument("--force", action="store_true", help="Overwrite existing GLOSSARY_seed.md")
+    p_exp.set_defaults(func=cmd_export_handoff)
+
+    p_boot = sub.add_parser("bootstrap-downstream", help="Print integration commands for Stage 2 or Stage 3.")
+    p_boot.add_argument("--stage", choices=("experiment", "paper"), required=True)
+    p_boot.set_defaults(func=cmd_bootstrap_downstream)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
