@@ -113,7 +113,7 @@ python3 .proposal-kit/scripts/proposal_tools.py init --title "你的研究暂定
 python .proposal-kit/scripts/proposal_tools.py status
 
 # 按配置或 orchestrator_capabilities JSON 解析“首个与主控不同的模型”
-python .proposal-kit/scripts/proposal_tools.py resolve-peer --orchestrator-provider antigravity --orchestrator-model gemini-4-neon
+python .proposal-kit/scripts/proposal_tools.py resolve-peer --orchestrator-provider antigravity --orchestrator-model gemini-4-carbon
 
 # 合并已定稿的 4 节为根目录 research_design.md
 python .proposal-kit/scripts/proposal_tools.py assemble

@@ -33,14 +33,14 @@ debate_policy:
   reuse_thread_within_section: true
 
 # 有序候选模型列表（从上至下扫描，取首个与当前主控模型不同且可用的条目）
-# 默认配置：模型 1 Gemini Neon (High)，模型 2 GPT-6.3 Astra (High, Fast)
+# 默认配置：模型 1 Gemini Carbon (High)，模型 2 GPT-6.3 Astra (High, Fast)
 # 如需增删或调整本机模型顺序，可直接编辑本文件或创建不入库的 `proposal-models.local.yaml`。
 models:
-  - id: gemini-4-neon
-    display_name: "Gemini Neon (High)"
+  - id: gemini-4-carbon
+    display_name: "Gemini Carbon (High)"
     providerInstanceId: antigravity
     driverKind: antigravity
-    model: gemini-4-neon
+    model: gemini-4-carbon
     family: gemini
     tier: flagship
     enabled: true

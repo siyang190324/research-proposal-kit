@@ -23,7 +23,7 @@ class TestYamlAndPeerResolution(unittest.TestCase):
         self.assertEqual(cfg.get("orchestrator"), "t3-code")
         self.assertTrue(cfg["peer_selection"]["prefer_different_family"])
         self.assertEqual(len(cfg["models"]), 2)
-        self.assertEqual(cfg["models"][0]["model"], "gemini-4-neon")
+        self.assertEqual(cfg["models"][0]["model"], "gemini-4-carbon")
         self.assertEqual(cfg["models"][0]["options"].get("thought_level"), "high")
         self.assertEqual(cfg["models"][1]["model"], "gpt-6.3-astra")
         self.assertEqual(cfg["models"][1]["options"].get("reasoningEffort"), "high")
@@ -36,26 +36,26 @@ class TestYamlAndPeerResolution(unittest.TestCase):
 
     def test_resolve_peer_cross_family_and_symmetry(self) -> None:
         cfg = pt.load_models_config(REPO_ROOT)
-        # When orchestrator is gemini-4-neon -> should pick gpt-6.3-astra
-        r1 = pt.resolve_peer_model(cfg, "antigravity", "gemini-4-neon")
+        # When orchestrator is gemini-4-carbon -> should pick gpt-6.3-astra
+        r1 = pt.resolve_peer_model(cfg, "antigravity", "gemini-4-carbon")
         self.assertTrue(r1["found"])
         self.assertEqual(r1["delegateTarget"]["model"], "gpt-6.3-astra")
         self.assertEqual(r1["selection_reason"], "cross_family_strong")
 
-        # When orchestrator is gpt-6.3-astra -> should pick gemini-4-neon (first different model)
+        # When orchestrator is gpt-6.3-astra -> should pick gemini-4-carbon (first different model)
         r2 = pt.resolve_peer_model(cfg, "codex", "gpt-6.3-astra")
         self.assertTrue(r2["found"])
-        self.assertEqual(r2["delegateTarget"]["model"], "gemini-4-neon")
+        self.assertEqual(r2["delegateTarget"]["model"], "gemini-4-carbon")
 
         # When the only other configured model is excluded and no runtime capabilities -> not found
-        r3 = pt.resolve_peer_model(cfg, "antigravity", "gemini-4-neon", exclude=["codex/gpt-6.3-astra"])
+        r3 = pt.resolve_peer_model(cfg, "antigravity", "gemini-4-carbon", exclude=["codex/gpt-6.3-astra"])
         self.assertFalse(r3["found"])
 
     def test_resolve_peer_respects_runtime_capabilities_and_disabled_providers(self) -> None:
         cfg = pt.load_models_config(REPO_ROOT)
         caps = {
             "inheritedProviderInstanceId": "antigravity",
-            "inheritedModel": "gemini-4-neon",
+            "inheritedModel": "gemini-4-carbon",
             "providers": [
                 {
                     "providerInstanceId": "codex",
@@ -77,9 +77,9 @@ class TestYamlAndPeerResolution(unittest.TestCase):
                 },
             ],
         }
-        r = pt.resolve_peer_model(cfg, "antigravity", "gemini-4-neon", capabilities=caps)
+        r = pt.resolve_peer_model(cfg, "antigravity", "gemini-4-carbon", capabilities=caps)
         self.assertTrue(r["found"])
-        # Skips disabled codex in YAML, falls back to runtime capabilities, avoids same-family carbon, picks step-5!
+        # Skips disabled codex in YAML, falls back to runtime capabilities, avoids same-family neon, picks step-5!
         self.assertEqual(r["source"], "runtime_capabilities")
         self.assertEqual(r["delegateTarget"]["providerInstanceId"], "claude-step5")
         self.assertEqual(r["delegateTarget"]["model"], "step-5")
@@ -102,7 +102,7 @@ class TestYamlAndPeerResolution(unittest.TestCase):
                 encoding="utf-8",
             )
             cfg = pt.load_models_config(root)
-            r = pt.resolve_peer_model(cfg, "antigravity", "gemini-4-neon")
+            r = pt.resolve_peer_model(cfg, "antigravity", "gemini-4-carbon")
             self.assertTrue(r["found"])
             self.assertEqual(r["delegateTarget"]["model"], "custom-reasoning-1")
 
@@ -384,7 +384,7 @@ class TestEndToEndLifecycle(unittest.TestCase):
                     "--orchestrator-provider",
                     "antigravity",
                     "--orchestrator-model",
-                    "gemini-4-neon",
+                    "gemini-4-carbon",
                     "--save-state",
                 ]
             ),
