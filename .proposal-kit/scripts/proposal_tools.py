@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import re
 import sys
@@ -18,6 +19,10 @@ from typing import Any
 
 KIT_DIR_NAME = ".proposal-kit"
 PROPOSAL_DIR_NAME = "proposal"
+EXPERIMENT_DIR_NAME = "experiment"
+TRACKER_REL_PATH = f"{EXPERIMENT_DIR_NAME}/EXPERIMENT_TRACKER.md"
+EXP_LOG_REL_PATH = f"{EXPERIMENT_DIR_NAME}/EXPERIMENT_LOG.md"
+TRACES_DIR_REL = f"{PROPOSAL_DIR_NAME}/reviews/traces"
 HUMAN_OVERVIEW_FILENAME = "研究设计总览.md"
 HUMAN_OVERVIEW_MAX_LINES = 300
 T3_TEMPLATE_REPO = "https://github.com/siyang190324/t3-agent-workflow-template"
@@ -43,6 +48,7 @@ VALID_ROUND_VERDICTS = {
     "PASS",
     "PASS_WITH_FIXES",
     "BLOCK",
+    "REVIEW_UNAVAILABLE",
 }
 
 SECRET_PATTERNS = [
@@ -62,6 +68,94 @@ UNRESOLVED_PLACEHOLDER_PATTERNS = [
 
 def _utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    h.update(path.read_bytes())
+    return f"sha256:{h.hexdigest()}"
+
+
+def _classify_review_independence(orchestrator: dict[str, Any] | None, peer: str) -> str:
+    if not isinstance(orchestrator, dict) or not peer.strip():
+        return "unknown"
+    orch_model = str(orchestrator.get("model") or "").strip()
+    orch_prov = str(orchestrator.get("providerInstanceId") or "").strip()
+    orch_fam = str(orchestrator.get("family") or (infer_model_family(orch_model, orch_prov) if orch_model else "")).lower()
+    if not orch_fam:
+        return "unknown"
+    raw_peer = peer.strip()
+    if "/" in raw_peer:
+        peer_prov, peer_model = raw_peer.split("/", 1)
+    else:
+        peer_prov, peer_model = "", raw_peer
+    peer_fam = infer_model_family(peer_model.strip(), peer_prov.strip()).lower()
+    if not peer_fam:
+        return "unknown"
+    return "same-family" if peer_fam == orch_fam else "cross-family"
+
+
+def _evaluate_global_audit(root: Path, st: dict[str, Any]) -> tuple[str, list[str], list[str]]:
+    """Compute effective Phase 3 acceptance status (done != accepted, fail-closed on BLOCK/STALE)."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    ga = st.get("global_audit") or {}
+    ga_rounds = int(ga.get("rounds_used", 0))
+    ga_max = int(ga.get("max_rounds", 2))
+    ga_verdict = str(ga.get("verdict") or "").upper()
+    assembled_rel = st.get("assembled_file")
+    assembled_path = (root / assembled_rel) if assembled_rel else None
+
+    if ga_rounds > ga_max:
+        errors.append(f"Phase 3 global_audit exceeded max rounds: {ga_rounds}/{ga_max}")
+
+    if ga_verdict in ("BLOCK", "REVIEW_UNAVAILABLE"):
+        errors.append(
+            f"Phase 3 global_audit verdict is '{ga_verdict}' (unaccepted); "
+            "resolve all blocking issues and pass Round 2 targeted re-audit before handoff"
+        )
+        return "blocked", errors, warnings
+
+    if ga_verdict == "PASS_WITH_FIXES":
+        errors.append(
+            "Phase 3 global_audit verdict is 'PASS_WITH_FIXES' (unaccepted); "
+            "apply fixes, re-run assemble, and pass Round 2 targeted re-audit to obtain PASS"
+        )
+        return "needs_fix", errors, warnings
+
+    if ga_rounds == 0:
+        if assembled_path is not None and assembled_path.is_file():
+            warnings.append(
+                "Phase 3 global_audit has not been run yet (run Round 1 audit + Kill-Argument before handoff)"
+            )
+        return "pending", errors, warnings
+
+    if ga_verdict == "PASS":
+        if ga.get("status") == "provisional":
+            errors.append(
+                "Phase 3 global_audit PASS was recorded by a same-family reviewer (provisional); "
+                "cross-family reviewer acceptance is required"
+            )
+            return "provisional", errors, warnings
+
+        if assembled_path is not None and assembled_path.is_file():
+            current_sha = _sha256_file(assembled_path)
+            audited_sha = ga.get("audited_sha256")
+            user_sync_sha = st.get("user_sync_sha256")
+            if audited_sha and current_sha != audited_sha:
+                if user_sync_sha and user_sync_sha == current_sha:
+                    return "user_synced", errors, warnings
+                errors.append(
+                    f"Phase 3 global_audit is STALE: {assembled_rel} changed after last PASS audit "
+                    f"(audited={audited_sha[:19]}..., current={current_sha[:19]}...); "
+                    "re-run Round 2 targeted re-audit (or 'assemble --user-approved-sync' for user-authorized scope/budget trim)"
+                )
+                return "stale", errors, warnings
+        return "accepted", errors, warnings
+
+    errors.append(f"Phase 3 global_audit has unrecognized verdict '{ga_verdict}'")
+    return "blocked", errors, warnings
 
 
 # ---------------------------------------------------------------------------
@@ -462,7 +556,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         }
 
     state: dict[str, Any] = {
-        "schema_version": "2.0",
+        "schema_version": "2.1",
         "project_title": args.title,
         "research_type": args.type,
         "confirm_mode": args.mode,
@@ -486,12 +580,15 @@ def cmd_init(args: argparse.Namespace) -> int:
         "global_audit": {
             "status": "pending",
             "rounds_used": 0,
-            "max_rounds": 1,
+            "max_rounds": 2,
             "verdict": None,
+            "audited_sha256": None,
             "rounds": [],
             "review_file": f"{PROPOSAL_DIR_NAME}/reviews/phase3_global_audit.md",
         },
         "assembled_file": None,
+        "assembled_sha256": None,
+        "user_sync_sha256": None,
         "human_overview_file": HUMAN_OVERVIEW_FILENAME,
         "handoff_exported_at": None,
     }
@@ -595,8 +692,9 @@ def cmd_status(args: argparse.Namespace) -> int:
             f"  {sid} [{sec['status']:11s}] rounds={sec['rounds_used']}/{sec['max_rounds']} "
             f"verdict={str(sec['verdict']):9s} ({mark}) {title}"
         )
+    eff_ga_status, _, _ = _evaluate_global_audit(root, st)
     print(
-        f"Phase 3 Global Audit: status={ga['status']} rounds={ga['rounds_used']}/{ga['max_rounds']} "
+        f"Phase 3 Global Audit: status={eff_ga_status} rounds={ga['rounds_used']}/{ga['max_rounds']} "
         f"verdict={ga['verdict']} assembled={st.get('assembled_file')}"
     )
     ov_rel = st.get("human_overview_file") or HUMAN_OVERVIEW_FILENAME
@@ -645,14 +743,78 @@ def cmd_record_round(args: argparse.Namespace) -> int:
     if rnd < 1 or rnd > max_rounds:
         print(f"[ERROR] Round {rnd} out of allowed bounds [1, {max_rounds}] for '{target}'.", file=sys.stderr)
         return 1
+    if target == "global_audit" and rnd == 2 and int(bucket.get("rounds_used", 0)) < 1:
+        print("[ERROR] Phase 3 global_audit Round 1 must be recorded before Round 2 targeted re-audit.", file=sys.stderr)
+        return 1
 
-    entry = {
+    independence = _classify_review_independence(st.get("orchestrator"), args.peer or "")
+    if independence == "same-family":
+        print(
+            f"[WARN] Same-family peer review detected for '{target}' round {rnd} (peer='{args.peer}'). "
+            "Cross-family reviewer is required for independent acceptance.",
+            file=sys.stderr,
+        )
+
+    audited_sha: str | None = None
+    if target == "global_audit":
+        assembled_rel = st.get("assembled_file")
+        if assembled_rel and (root / assembled_rel).is_file():
+            audited_sha = _sha256_file(root / assembled_rel)
+
+    recorded_at = _utc_now()
+    trace_dir_rel: str | None = None
+    prompt_file = getattr(args, "prompt_file", "") or ""
+    response_file = getattr(args, "response_file", "") or ""
+    thread_id = getattr(args, "thread_id", "") or ""
+    if prompt_file or response_file or thread_id:
+        trace_dir = root / TRACES_DIR_REL / target / f"r{rnd}"
+        trace_dir.mkdir(parents=True, exist_ok=True)
+        has_prompt = False
+        has_response = False
+        if prompt_file:
+            p_src = Path(prompt_file)
+            if not p_src.is_file():
+                print(f"[ERROR] --prompt-file not found: {prompt_file}", file=sys.stderr)
+                return 1
+            (trace_dir / "prompt.md").write_text(p_src.read_text(encoding="utf-8"), encoding="utf-8")
+            has_prompt = True
+        if response_file:
+            r_src = Path(response_file)
+            if not r_src.is_file():
+                print(f"[ERROR] --response-file not found: {response_file}", file=sys.stderr)
+                return 1
+            (trace_dir / "response.md").write_text(r_src.read_text(encoding="utf-8"), encoding="utf-8")
+            has_response = True
+        trace_meta = {
+            "target": target,
+            "round": rnd,
+            "max_rounds": max_rounds,
+            "verdict": verdict,
+            "peer": args.peer or "",
+            "orchestrator": st.get("orchestrator"),
+            "review_independence": independence,
+            "thread_id": thread_id or None,
+            "audited_sha256": audited_sha,
+            "prompt_file": "prompt.md" if has_prompt else None,
+            "response_file": "response.md" if has_response else None,
+            "recorded_at": recorded_at,
+        }
+        (trace_dir / "meta.json").write_text(json.dumps(trace_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        trace_dir_rel = trace_dir.relative_to(root).as_posix()
+
+    entry: dict[str, Any] = {
         "round": rnd,
         "verdict": verdict,
         "peer": args.peer or "",
+        "review_independence": independence,
+        "thread_id": thread_id or None,
+        "trace_dir": trace_dir_rel,
         "summary": args.summary,
-        "recorded_at": _utc_now(),
+        "recorded_at": recorded_at,
     }
+    if audited_sha is not None:
+        entry["audited_sha256"] = audited_sha
+
     rounds = [r for r in bucket.get("rounds", []) if r.get("round") != rnd]
     rounds.append(entry)
     rounds.sort(key=lambda r: r["round"])
@@ -661,18 +823,35 @@ def cmd_record_round(args: argparse.Namespace) -> int:
     bucket["verdict"] = verdict if target != "feasibility" else bucket.get("verdict")
     if bucket.get("status") == "pending":
         bucket["status"] = "in_review"
-    if target == "global_audit" and verdict in ("PASS", "PASS_WITH_FIXES"):
-        bucket["status"] = "completed"
+    if target == "global_audit":
+        bucket["audited_sha256"] = audited_sha
+        st["user_sync_sha256"] = None
+        if verdict == "PASS":
+            bucket["status"] = "provisional" if independence == "same-family" else "accepted"
+        elif verdict == "PASS_WITH_FIXES":
+            bucket["status"] = "needs_fix"
+        elif verdict in ("BLOCK", "REVIEW_UNAVAILABLE"):
+            bucket["status"] = "blocked"
+        else:
+            bucket["status"] = "in_review"
 
     save_state(root, st)
 
     review_path = root / bucket["review_file"]
     review_path.parent.mkdir(parents=True, exist_ok=True)
     header = f"# 跨模型辩论摘要：{target}\n\n" if not review_path.exists() else ""
+    extra_lines = ""
+    if thread_id:
+        extra_lines += f"- **审稿线程**：`{thread_id}`\n"
+    if trace_dir_rel:
+        extra_lines += f"- **原始 Trace 目录**：`{trace_dir_rel}`\n"
+    if audited_sha:
+        extra_lines += f"- **被审文件哈希**：`{audited_sha}`\n"
     block = (
         f"## Round {rnd}/{max_rounds}（{entry['recorded_at']}）\n"
-        f"- **对手模型**：`{entry['peer'] or 'unspecified'}`\n"
+        f"- **对手模型**：`{entry['peer'] or 'unspecified'}`（`{independence}`）\n"
         f"- **立场结论**：`{verdict}`\n"
+        f"{extra_lines}"
         f"- **核心摘要**：{args.summary}\n\n"
     )
     with review_path.open("a", encoding="utf-8") as fh:
@@ -805,11 +984,31 @@ def cmd_assemble(args: argparse.Namespace) -> int:
         f"论文写作交由 `paper-writing-kit` 按 `proposal/GLOSSARY_seed.md` 与实验统计账本执行。\n\n"
         "---\n\n"
     )
+    user_approved_sync = bool(getattr(args, "user_approved_sync", False))
+    if user_approved_sync:
+        ga = st.get("global_audit") or {}
+        if str(ga.get("verdict") or "").upper() != "PASS" or ga.get("status") not in ("accepted", "stale"):
+            print(
+                "[ERROR] --user-approved-sync is only allowed after Phase 3 global_audit has reached PASS/accepted; "
+                "it cannot bypass BLOCK, PASS_WITH_FIXES, or un-audited drafts.",
+                file=sys.stderr,
+            )
+            return 1
+
     out_path.write_text(header + "\n\n---\n\n".join(parts) + "\n", encoding="utf-8")
+    new_sha = _sha256_file(out_path)
 
     st["assembled_file"] = out_path.relative_to(root).as_posix()
+    st["assembled_sha256"] = new_sha
+    ga = st.get("global_audit") or {}
+    if user_approved_sync:
+        st["user_sync_sha256"] = new_sha
+    else:
+        st["user_sync_sha256"] = None
+        if ga.get("audited_sha256") and ga.get("audited_sha256") != new_sha and ga.get("status") == "accepted":
+            ga["status"] = "stale"
     save_state(root, st)
-    print(f"ASSEMBLED: {st['assembled_file']} ({len(parts)}/{len(SECTIONS)} sections)")
+    print(f"ASSEMBLED: {st['assembled_file']} ({len(parts)}/{len(SECTIONS)} sections, sha256={new_sha[:19]}...)")
     return 0
 
 
@@ -848,6 +1047,8 @@ def check_workspace(root: Path, strict: bool = False) -> tuple[list[str], list[s
         f"{KIT_DIR_NAME}/templates/04_handoff_to_t3.md",
         f"{KIT_DIR_NAME}/templates/05_glossary_seed.md",
         f"{KIT_DIR_NAME}/templates/06_human_overview.md",
+        f"{KIT_DIR_NAME}/templates/07_experiment_tracker.md",
+        f"{KIT_DIR_NAME}/templates/08_experiment_log.md",
         f"{KIT_DIR_NAME}/scripts/proposal_tools.py",
     ]
     for rel in required_kit_files:
@@ -940,9 +1141,9 @@ def check_workspace(root: Path, strict: bool = False) -> tuple[list[str], list[s
         if any_phase2_activity and not feas.get("user_confirmed"):
             errors.append("Phase 2 section activity recorded without Phase 1 user_confirmed=true")
 
-        ga = st.get("global_audit", {})
-        if int(ga.get("rounds_used", 0)) > int(ga.get("max_rounds", 1)):
-            errors.append(f"Phase 3 global_audit exceeded max rounds: {ga.get('rounds_used')}/{ga.get('max_rounds')}")
+        _, ga_errors, ga_warnings = _evaluate_global_audit(root, st)
+        errors.extend(ga_errors)
+        warnings.extend(ga_warnings)
 
         # Assembled research_design.md & human overview checks
         assembled_rel = st.get("assembled_file")
@@ -1014,7 +1215,21 @@ def cmd_export_handoff(args: argparse.Namespace) -> int:
     st = load_state(root)
     assembled_rel = st.get("assembled_file") or "research_design.md"
     assembled_path = root / assembled_rel
+
+    eff_ga_status, ga_errors, ga_warnings = _evaluate_global_audit(root, st)
+    if eff_ga_status not in ("accepted", "user_synced") and not getattr(args, "allow_unaccepted", False):
+        print(
+            f"[ERROR] Refusing to export handoff: Phase 3 global_audit status is '{eff_ga_status}' "
+            f"(verdict={st.get('global_audit', {}).get('verdict')}).",
+            file=sys.stderr,
+        )
+        for msg in ga_errors + ga_warnings:
+            print(f"  - {msg}", file=sys.stderr)
+        print("  Fix blocking issues and pass cross-family re-audit (or pass --allow-unaccepted only for debug).", file=sys.stderr)
+        return 1
+
     design_text = assembled_path.read_text(encoding="utf-8") if assembled_path.is_file() else ""
+    design_sha = _sha256_file(assembled_path) if assembled_path.is_file() else None
 
     rqs = sorted(set(re.findall(r"\bRQ\d+\b", design_text)), key=lambda x: int(x[2:]))
     exps = sorted(
@@ -1022,7 +1237,7 @@ def cmd_export_handoff(args: argparse.Namespace) -> int:
     )
 
     handoff = {
-        "schema_version": "2.0",
+        "schema_version": "2.1",
         "generated_at": _utc_now(),
         "source_workflow": "research-proposal-kit",
         "target_experiment_workflow": T3_TEMPLATE_REPO,
@@ -1030,17 +1245,32 @@ def cmd_export_handoff(args: argparse.Namespace) -> int:
         "project_title": st["project_title"],
         "research_type": st["research_type"],
         "design_document": assembled_rel,
+        "design_document_sha256": design_sha,
         "human_overview_document": st.get("human_overview_file") or HUMAN_OVERVIEW_FILENAME,
         "feasibility_verdict": st["feasibility"].get("verdict"),
         "selected_route": st["feasibility"].get("selected_route"),
         "peer_reviewer_used": st.get("selected_peer"),
         "global_audit_verdict": st["global_audit"].get("verdict"),
+        "global_audit_status": eff_ga_status,
         "detected_rqs": rqs,
         "detected_stages": exps,
+        "experiment_tracking": {
+            "tracker_file": TRACKER_REL_PATH,
+            "log_file": EXP_LOG_REL_PATH,
+        },
         "t3_execution_gates": {
+            "require_pre_deploy_code_review": True,
             "require_step0_calibration": True,
             "require_step0_5_sanity_probe_human_gate": True,
             "require_preflight_benchmark": True,
+            "require_three_tier_env_validation": True,
+            "auto_debug_budget": {
+                "max_targeted_patches": 2,
+                "max_clean_reimplements": 2,
+                "max_env_repairs_before_escalate": 2,
+            },
+            "queue_routing_threshold_jobs": 10,
+            "require_layer2_training_quality_check": True,
             "require_resume_idempotency": True,
             "forbid_executor_design_doc_edits": True,
             "forbid_llm_polling_for_long_runs": True,
@@ -1049,8 +1279,9 @@ def cmd_export_handoff(args: argparse.Namespace) -> int:
         },
         "recommended_first_actions": [
             "安装 t3-agent-workflow-template 至项目根目录（AGENTS.md, GEMINI.md, .agents/）并运行 python .agents/scripts/check_workflow_consistency.py --strict-crlf",
-            "按 research_design.md 第 4 节 L0/L1/L2 预拆解表创建物理独立的 L0 纯通用原语与 L1 编排骨架",
-            "在计算端先跑 Step 0（基础管线校准）与 Step 0.5（小样本摸底探针），经人工拍板后再启动全量 P0 实验",
+            "按 research_design.md 第 4 节 L0/L1/L2 预拆解表创建物理独立的 L0 纯通用原语与 L1 编排骨架，并通过离线夹具单测",
+            "正式烧卡前执行上卡前跨模型代码逻辑审查（核查方法忠实度、防泄漏与真实 Ground Truth 评测），CRITICAL 清零再上卡",
+            "在计算端完成三阶环境验收（Import -> Kernel Witness -> Agent-follows-doc），先跑 Step 0 与 Step 0.5 并实时维护 experiment/EXPERIMENT_TRACKER.md 与 experiment/EXPERIMENT_LOG.md；>=10 任务或含阶段依赖时走声明式队列 + 双层监控",
         ],
         "paper_handoff": {
             "glossary_seed": f"{PROPOSAL_DIR_NAME}/GLOSSARY_seed.md",
@@ -1078,9 +1309,24 @@ def cmd_export_handoff(args: argparse.Namespace) -> int:
                 )
         glossary_seed_path.write_text(base_glossary, encoding="utf-8")
 
+    # Seed the two lightweight experiment progress living documents (never overwrite live logs unless --overwrite-tracking)
+    seeded_tracking: list[str] = []
+    overwrite_tracking = bool(getattr(args, "overwrite_tracking", False))
+    for rel_dst, tpl_name in (
+        (TRACKER_REL_PATH, "07_experiment_tracker.md"),
+        (EXP_LOG_REL_PATH, "08_experiment_log.md"),
+    ):
+        dst_path = root / rel_dst
+        if not dst_path.exists() or overwrite_tracking:
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            content = _template_text(root, tpl_name).replace("<PROJECT_TITLE>", st["project_title"])
+            dst_path.write_text(content, encoding="utf-8")
+            seeded_tracking.append(rel_dst)
+
     st["handoff_exported_at"] = _utc_now()
     save_state(root, st)
-    print(f"EXPORTED: {handoff_path.relative_to(root).as_posix()} & {glossary_seed_path.relative_to(root).as_posix()}")
+    extra = f" & {', '.join(seeded_tracking)}" if seeded_tracking else ""
+    print(f"EXPORTED: {handoff_path.relative_to(root).as_posix()} & {glossary_seed_path.relative_to(root).as_posix()}{extra}")
     return 0
 
 
@@ -1137,13 +1383,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--root", default=".", help="Project root directory")
     p_status.set_defaults(func=cmd_status)
 
-    p_rec = sub.add_parser("record-round", help="Record one cross-model debate round (Phase 1 <=3, Phase 2 <=2, Phase 3 =1).")
+    p_rec = sub.add_parser("record-round", help="Record one cross-model debate round (Phase 1 <=3, Phase 2 <=2, Phase 3 <=2).")
     p_rec.add_argument("--root", default=".", help="Project root directory")
     p_rec.add_argument("--target", required=True, help="feasibility | global_audit | S01..S04")
-    p_rec.add_argument("--round", type=int, required=True, help="Round number (1..3 for feasibility, 1..2 for sections, 1 for global_audit)")
-    p_rec.add_argument("--verdict", required=True, help="ACCEPT|REVISE|REJECT|CONSENSUS|DISPUTED|PASS|PASS_WITH_FIXES|BLOCK")
+    p_rec.add_argument("--round", type=int, required=True, help="Round number (1..3 for feasibility, 1..2 for sections/global_audit)")
+    p_rec.add_argument("--verdict", required=True, help="ACCEPT|REVISE|REJECT|CONSENSUS|DISPUTED|PASS|PASS_WITH_FIXES|BLOCK|REVIEW_UNAVAILABLE")
     p_rec.add_argument("--peer", default="", help="Peer model identifier")
     p_rec.add_argument("--summary", required=True, help="Compact summary of debate round")
+    p_rec.add_argument("--prompt-file", default="", help="Optional path to verbatim reviewer prompt to archive in traces/")
+    p_rec.add_argument("--response-file", default="", help="Optional path to verbatim raw reviewer response to archive in traces/")
+    p_rec.add_argument("--thread-id", default="", help="Optional durable reviewer thread id for audit trace")
     p_rec.set_defaults(func=cmd_record_round)
 
     p_conf = sub.add_parser("confirm-feasibility", help="Record Phase 1 verdict and Hard Gate 1 user confirmation.")
@@ -1167,6 +1416,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--output", default="research_design.md", help="Output markdown path relative to root")
     p_asm.add_argument("--version", default="v1.0", help="Document version tag")
     p_asm.add_argument("--allow-partial", action="store_true", help="Allow assembling unfrozen/partial sections")
+    p_asm.add_argument(
+        "--user-approved-sync",
+        action="store_true",
+        help="Record user-authorized Hard Gate 2 scope/budget sync on top of an already-accepted PASS global_audit",
+    )
     p_asm.set_defaults(func=cmd_assemble)
 
     p_chk = sub.add_parser("check", help="Run deterministic consistency and hygiene checks.")
@@ -1174,9 +1428,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--strict", action="store_true", help="Treat warnings as errors")
     p_chk.set_defaults(func=cmd_check)
 
-    p_exp = sub.add_parser("export-handoff", help="Export handoff_to_t3.json and GLOSSARY_seed.md.")
+    p_exp = sub.add_parser("export-handoff", help="Export handoff_to_t3.json, GLOSSARY_seed.md, and experiment progress docs.")
     p_exp.add_argument("--root", default=".", help="Project root directory")
     p_exp.add_argument("--force", action="store_true", help="Overwrite existing GLOSSARY_seed.md")
+    p_exp.add_argument(
+        "--overwrite-tracking",
+        action="store_true",
+        help="Overwrite existing experiment/EXPERIMENT_TRACKER.md and EXPERIMENT_LOG.md (default: seed only if missing)",
+    )
+    p_exp.add_argument(
+        "--allow-unaccepted",
+        action="store_true",
+        help="Debug override: export handoff even if Phase 3 global_audit is not accepted",
+    )
     p_exp.set_defaults(func=cmd_export_handoff)
 
     p_boot = sub.add_parser("bootstrap-downstream", help="Print integration commands for Stage 2 or Stage 3.")

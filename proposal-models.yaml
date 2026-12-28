@@ -1,6 +1,6 @@
 # 论文方案生成工作流 · 有序候选模型列表（proposal-models.yaml）
 #
-# 用途：定义“与模型列表中的首个与主控模型不同的模型进行 ≤3 轮交流”的候选顺序与筛选策略。
+# 用途：定义“与模型列表中的首个与主控模型不同的模型进行跨模型红蓝对抗审稿”的候选顺序与筛选策略。
 # 本地覆盖：如需本机定制且不提交至 Git，可创建同级 `proposal-models.local.yaml`（已被 .gitignore 忽略）。
 # 解析命令：python .proposal-kit/scripts/proposal_tools.py resolve-peer --orchestrator-provider <p> --orchestrator-model <m>
 
@@ -20,11 +20,14 @@ peer_selection:
 
 debate_policy:
   max_rounds_feasibility: 3
-  max_rounds_per_section: 3
-  global_audit_rounds: 1
+  max_rounds_per_section: 2
+  global_audit_max_rounds: 2
+  global_audit_round2_only_on_non_pass: true
   early_stop_on_consensus: true
   reviewer_role: review
   reviewer_read_only: true
+  enforce_hero_scope_limits: true
+  save_raw_review_traces: true
   # 同节第 2/3 轮优先通过 t3_thread_send 延续本节审稿线程；新章节强制新开 delegate_task。
   reuse_thread_within_section: true
 

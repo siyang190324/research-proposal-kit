@@ -28,6 +28,10 @@ class TestYamlAndPeerResolution(unittest.TestCase):
         self.assertEqual(cfg["models"][1]["model"], "gpt-6.3-astra")
         self.assertEqual(cfg["models"][1]["options"].get("reasoningEffort"), "high")
         self.assertEqual(cfg["models"][1]["options"].get("serviceTier"), "priority")
+        self.assertEqual(cfg["debate_policy"]["max_rounds_per_section"], 2)
+        self.assertEqual(cfg["debate_policy"]["global_audit_max_rounds"], 2)
+        self.assertTrue(cfg["debate_policy"]["enforce_hero_scope_limits"])
+        self.assertTrue(cfg["debate_policy"]["save_raw_review_traces"])
 
     def test_resolve_peer_cross_family_and_symmetry(self) -> None:
         cfg = pt.load_models_config(REPO_ROOT)
@@ -274,6 +278,13 @@ class TestEndToEndLifecycle(unittest.TestCase):
 
             # 6. Assemble + Global audit + Human Overview Check + Export Handoff
             self.assertEqual(pt.main(["assemble", "--root", str(root)]), 0)
+            # Export must fail closed before global_audit passes
+            self.assertNotEqual(pt.main(["export-handoff", "--root", str(root), "--force"]), 0)
+
+            prompt_tmp = root / "tmp_prompt.md"
+            resp_tmp = root / "tmp_resp.md"
+            prompt_tmp.write_text("Raw audit prompt (paths only)\n", encoding="utf-8")
+            resp_tmp.write_text("VERDICT: PASS\nSINGLE_KILL_ARGUMENT: NONE\n", encoding="utf-8")
             self.assertEqual(
                 pt.main(
                     [
@@ -288,12 +299,29 @@ class TestEndToEndLifecycle(unittest.TestCase):
                         "PASS",
                         "--peer",
                         "codex/gpt-6.3-astra",
+                        "--thread-id",
+                        "thread-ga-r1",
+                        "--prompt-file",
+                        str(prompt_tmp),
+                        "--response-file",
+                        str(resp_tmp),
                         "--summary",
                         "All cross-section checks passed",
                     ]
                 ),
                 0,
             )
+            prompt_tmp.unlink()
+            resp_tmp.unlink()
+
+            # Verify raw trace archived verbatim
+            trace_dir = root / "proposal" / "reviews" / "traces" / "global_audit" / "r1"
+            self.assertTrue((trace_dir / "prompt.md").is_file())
+            self.assertIn("SINGLE_KILL_ARGUMENT: NONE", (trace_dir / "response.md").read_text(encoding="utf-8"))
+            trace_meta = json.loads((trace_dir / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(trace_meta["thread_id"], "thread-ga-r1")
+            self.assertTrue(str(trace_meta["audited_sha256"]).startswith("sha256:"))
+
             # Strict check must fail before 研究设计总览.md is created
             self.assertNotEqual(pt.main(["check", "--root", str(root), "--strict"]), 0)
 
@@ -313,12 +341,250 @@ class TestEndToEndLifecycle(unittest.TestCase):
             self.assertEqual(pt.main(["export-handoff", "--root", str(root), "--force"]), 0)
 
             handoff = json.loads((root / "proposal" / "handoff_to_t3.json").read_text(encoding="utf-8"))
+            self.assertEqual(handoff["schema_version"], "2.1")
+            self.assertEqual(handoff["global_audit_status"], "accepted")
+            self.assertTrue(str(handoff["design_document_sha256"]).startswith("sha256:"))
             self.assertEqual(handoff["detected_rqs"], ["RQ1", "RQ2"])
             self.assertEqual(handoff["human_overview_document"], pt.HUMAN_OVERVIEW_FILENAME)
             self.assertIn("Step 0", handoff["detected_stages"])
+            self.assertEqual(handoff["experiment_tracking"]["tracker_file"], pt.TRACKER_REL_PATH)
+            self.assertEqual(handoff["experiment_tracking"]["log_file"], pt.EXP_LOG_REL_PATH)
+            gates = handoff["t3_execution_gates"]
+            self.assertTrue(gates["require_pre_deploy_code_review"])
+            self.assertTrue(gates["require_three_tier_env_validation"])
+            self.assertEqual(gates["auto_debug_budget"]["max_targeted_patches"], 2)
+            self.assertEqual(gates["auto_debug_budget"]["max_clean_reimplements"], 2)
+            self.assertEqual(gates["queue_routing_threshold_jobs"], 10)
+            self.assertTrue(gates["require_layer2_training_quality_check"])
+
+            # Verify two experiment progress living docs seeded & protected from --force clobber
+            tracker_p = root / pt.TRACKER_REL_PATH
+            log_p = root / pt.EXP_LOG_REL_PATH
+            self.assertTrue(tracker_p.is_file())
+            self.assertTrue(log_p.is_file())
+            self.assertIn("Demo Study", tracker_p.read_text(encoding="utf-8"))
+            tracker_p.write_text(tracker_p.read_text(encoding="utf-8") + "\nCUSTOM_LIVE_ENTRY\n", encoding="utf-8")
+            self.assertEqual(pt.main(["export-handoff", "--root", str(root), "--force"]), 0)
+            self.assertIn("CUSTOM_LIVE_ENTRY", tracker_p.read_text(encoding="utf-8"))
+
             glossary_txt = (root / "proposal" / "GLOSSARY_seed.md").read_text(encoding="utf-8")
             self.assertIn("Extracted Draft from S02", glossary_txt)
             self.assertIn("Metric A", glossary_txt)
+
+    def _prepare_assembled_project(self, root: Path) -> None:
+        self._setup_project(root)
+        self.assertEqual(pt.main(["init", "--root", str(root), "--title", "Gate Test", "--type", "empirical"]), 0)
+        self.assertEqual(
+            pt.main(
+                [
+                    "resolve-peer",
+                    "--root",
+                    str(root),
+                    "--orchestrator-provider",
+                    "antigravity",
+                    "--orchestrator-model",
+                    "gemini-4-neon",
+                    "--save-state",
+                ]
+            ),
+            0,
+        )
+        (root / "proposal" / "01_literature_ledger.md").write_text(
+            "| L1 | Doe, 2026 | Study | Verified | https://arxiv.org/abs/2601.12345 | Core | Gap |\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            pt.main(
+                [
+                    "record-round",
+                    "--root",
+                    str(root),
+                    "--target",
+                    "feasibility",
+                    "--round",
+                    "1",
+                    "--verdict",
+                    "ACCEPT",
+                    "--peer",
+                    "codex/gpt-6.3-astra",
+                    "--summary",
+                    "GO",
+                ]
+            ),
+            0,
+        )
+        self.assertEqual(
+            pt.main(
+                [
+                    "confirm-feasibility",
+                    "--root",
+                    str(root),
+                    "--verdict",
+                    "GO",
+                    "--route",
+                    "Route A",
+                    "--user-confirmed",
+                ]
+            ),
+            0,
+        )
+        sample_bodies = {
+            "S01": "## 1. S01\nRQ1 and RQ2.\n",
+            "S02": "## 2. S02\n### 术语与符号表\n- Acc: accuracy.\n",
+            "S03": "## 3. S03\nStep 0 and Step 0.5 and Exp 1.\n",
+            "S04": "## 4. S04\nL0 and L1 handoff.\n",
+        }
+        for sid, fname, _ in pt.SECTIONS:
+            (root / "proposal" / "sections" / fname).write_text(sample_bodies[sid], encoding="utf-8")
+            self.assertEqual(
+                pt.main(
+                    [
+                        "record-round",
+                        "--root",
+                        str(root),
+                        "--target",
+                        sid,
+                        "--round",
+                        "1",
+                        "--verdict",
+                        "ACCEPT",
+                        "--peer",
+                        "codex/gpt-6.3-astra",
+                        "--summary",
+                        "ok",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(pt.main(["freeze-section", "--root", str(root), "--section", sid]), 0)
+        self.assertEqual(pt.main(["assemble", "--root", str(root)]), 0)
+        (root / pt.HUMAN_OVERVIEW_FILENAME).write_text("# Gate Test：研究设计总览\n\n摘要。\n", encoding="utf-8")
+
+    def test_phase3_block_stale_and_targeted_reaudit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._prepare_assembled_project(root)
+
+            # 1. Round 1 BLOCK must block check and export-handoff (cannot self-acquit)
+            self.assertEqual(
+                pt.main(
+                    [
+                        "record-round",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "global_audit",
+                        "--round",
+                        "1",
+                        "--verdict",
+                        "BLOCK",
+                        "--peer",
+                        "codex/gpt-6.3-astra",
+                        "--summary",
+                        "Found 2 P0 cross-section drifts",
+                    ]
+                ),
+                0,
+            )
+            self.assertNotEqual(pt.main(["check", "--root", str(root)]), 0)
+            self.assertNotEqual(pt.main(["export-handoff", "--root", str(root)]), 0)
+            # --user-approved-sync must be rejected while BLOCKed
+            self.assertNotEqual(pt.main(["assemble", "--root", str(root), "--user-approved-sync"]), 0)
+
+            # 2. Orchestrator fixes S03 & re-assembles, still blocked until Round 2 targeted re-audit passes
+            s03_path = root / "proposal" / "sections" / pt.SECTION_MAP["S03"][0]
+            s03_path.write_text("## 3. S03\nStep 0, Step 0.5, Exp 1 (fixed P0 drift).\n", encoding="utf-8")
+            self.assertEqual(pt.main(["assemble", "--root", str(root)]), 0)
+            self.assertNotEqual(pt.main(["check", "--root", str(root)]), 0)
+            self.assertNotEqual(pt.main(["export-handoff", "--root", str(root)]), 0)
+
+            # 3. Same-family reviewer PASS must remain provisional and still fail acceptance
+            self.assertEqual(
+                pt.main(
+                    [
+                        "record-round",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "global_audit",
+                        "--round",
+                        "2",
+                        "--verdict",
+                        "PASS",
+                        "--peer",
+                        "antigravity/gemini-4-carbon",
+                        "--summary",
+                        "same-family attempt",
+                    ]
+                ),
+                0,
+            )
+            self.assertNotEqual(pt.main(["check", "--root", str(root)]), 0)
+            self.assertNotEqual(pt.main(["export-handoff", "--root", str(root)]), 0)
+
+            # 4. Cross-family Round 2 PASS accepts the current hash
+            self.assertEqual(
+                pt.main(
+                    [
+                        "record-round",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "global_audit",
+                        "--round",
+                        "2",
+                        "--verdict",
+                        "PASS",
+                        "--peer",
+                        "codex/gpt-6.3-astra",
+                        "--summary",
+                        "All P0 items verified closed",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(pt.main(["check", "--root", str(root), "--strict"]), 0)
+            self.assertEqual(pt.main(["export-handoff", "--root", str(root)]), 0)
+
+            # 5. Editing research_design.md directly after PASS triggers STALE and blocks check/export
+            rd_path = root / "research_design.md"
+            rd_path.write_text(rd_path.read_text(encoding="utf-8") + "\nUnverified late edit\n", encoding="utf-8")
+            self.assertNotEqual(pt.main(["check", "--root", str(root)]), 0)
+            self.assertNotEqual(pt.main(["export-handoff", "--root", str(root)]), 0)
+
+            # 6. Hard Gate 2 user-approved non-methodological sync after prior PASS succeeds
+            self.assertEqual(pt.main(["assemble", "--root", str(root), "--version", "v1.1", "--user-approved-sync"]), 0)
+            self.assertEqual(pt.main(["check", "--root", str(root), "--strict"]), 0)
+            self.assertEqual(pt.main(["export-handoff", "--root", str(root), "--force"]), 0)
+            handoff = json.loads((root / "proposal" / "handoff_to_t3.json").read_text(encoding="utf-8"))
+            self.assertEqual(handoff["global_audit_status"], "user_synced")
+
+    def test_phase3_review_unavailable_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._prepare_assembled_project(root)
+            self.assertEqual(
+                pt.main(
+                    [
+                        "record-round",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "global_audit",
+                        "--round",
+                        "1",
+                        "--verdict",
+                        "REVIEW_UNAVAILABLE",
+                        "--peer",
+                        "codex/gpt-6.3-astra",
+                        "--summary",
+                        "Peer service unavailable",
+                    ]
+                ),
+                0,
+            )
+            self.assertNotEqual(pt.main(["check", "--root", str(root)]), 0)
+            self.assertNotEqual(pt.main(["export-handoff", "--root", str(root)]), 0)
 
 
 if __name__ == "__main__":

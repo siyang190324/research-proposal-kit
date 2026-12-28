@@ -4,15 +4,15 @@
 
 本仓库与以下两个既有工作流仓库共同组成端到端科研闭环：
 
-1. **阶段一 · 选题调研与方案生成**：`research-proposal-kit`（本仓库）—— 约束澄清 → 证据化文献调研与可行性评估（≤3 轮跨模型辩论）→ 人工确认路线 → **4 节精简架构**逐节独立细化（每节 ≤2 轮跨模型协商）→ 1 轮全局终审 → 导出面向 Agent 执行的 `research_design.md` + 面向人工检阅决策的 `研究设计总览.md`（支持用户双向同步修订）。
-2. **阶段二 · 实验协作与远程运维**：[`t3-agent-workflow-template`](https://github.com/siyang190324/t3-agent-workflow-template) —— 读取 `research_design.md` 与 `proposal/handoff_to_t3.json`，按 L0/L1/L2 风险分层委派编码、Pre-Flight 标定、零 LLM 守护监控远程 GPU 实验并沉淀单一统计账本。
+1. **阶段一 · 选题调研与方案生成**：`research-proposal-kit`（本仓库）—— 约束澄清 → 证据化文献调研与可行性评估（≤3 轮跨模型辩论）→ 人工确认路线 → **4 节精简架构**逐节独立细化（每节 ≤2 轮，含 HERO 防过度防御约束与原始审稿 Trace 留痕）→ 全局终审 + Kill-Argument（遇 `BLOCK`/`PASS_WITH_FIXES` 须复核，`STALE` 哈希拦截）→ 导出面向 Agent 执行的 `research_design.md`、人工检阅决策的 `研究设计总览.md` 及两份实验进度活文档（`EXPERIMENT_TRACKER.md`、`EXPERIMENT_LOG.md`）。
+2. **阶段二 · 实验协作与远程运维**：[`t3-agent-workflow-template`](https://github.com/siyang190324/t3-agent-workflow-template) —— 读取 `research_design.md` 与 `proposal/handoff_to_t3.json`，按 L0/L1/L2 分层编码 → **上卡前跨模型代码逻辑审查** → 三阶环境校验与 **2 补丁+2 重写** Debug 纪律 → 按任务量路由至单批或**声明式多波次队列** + **双层监控**（零 LLM 进程守护 + 指数退避训练质量巡检）并沉淀单一统计账本。
 3. **阶段三 · 论文撰写、绘图与投稿**：[`paper-writing-kit`](https://github.com/siyang190324/paper-writing-kit) —— 复用 `proposal/GLOSSARY_seed.md`、`proposal/reviews/` 辩论沉淀与实验阶段统计账本，按三角色分工完成 LaTeX 撰写、统一配色矢量图、元素级 PPT 原理图重绘与编译验收。
 
 ```mermaid
 flowchart LR
-    P0["阶段一: research-proposal-kit<br/>文献与可行性(<=3轮) -> 4节精简协商(每节<=2轮) -> 全局终审(1轮)"]
-    H1["交接产物:<br/>research_design.md (Agent执行)<br/>研究设计总览.md (人工检阅/双向同步)<br/>handoff_to_t3.json & GLOSSARY_seed.md"]
-    P1["阶段二: t3-agent-workflow-template<br/>Step 0/0.5 -> L0/L1/L2 编码 -> 零LLM守护 -> 统计账本"]
+    P0["阶段一: research-proposal-kit<br/>文献与可行性(<=3轮) -> 4节精简协商(<=2轮+HERO) -> 全局终审+Kill-Arg(禁自审放行)"]
+    H1["交接产物:<br/>research_design.md & 研究设计总览.md<br/>handoff_to_t3.json & GLOSSARY_seed.md<br/>EXPERIMENT_TRACKER.md & EXPERIMENT_LOG.md"]
+    P1["阶段二: t3-agent-workflow-template<br/>上卡前代码审查 -> 三阶环境+2补2重写 -> 多波次队列+双层监控 -> 统计账本"]
     H2["交接产物:<br/>analysis/ 权威统计账本<br/>v1.x 修订版 research_design.md"]
     P2["阶段三: paper-writing-kit<br/>GLOSSARY.md + 矢量图表 + PPT 原理图 + LaTeX 撰稿"]
 
@@ -38,7 +38,9 @@ flowchart LR
     │   ├── 03_debate_prompts.md               # 跨模型红蓝对抗辩论与只读审稿模板（<=3 / <=2 / 1 轮）
     │   ├── 04_handoff_to_t3.md                # Phase 2 S04 面向 t3 实验工作流的交接区模板
     │   ├── 05_glossary_seed.md                # Phase 3 面向 paper-writing-kit 的术语表种子模板
-    │   └── 06_human_overview.md               # Phase 3 面向人工阅读检阅的《研究设计总览.md》模板
+    │   ├── 06_human_overview.md               # Phase 3 面向人工阅读检阅的《研究设计总览.md》模板
+    │   ├── 07_experiment_tracker.md           # Phase 3 播种的动态实验进度看板模板（EXPERIMENT_TRACKER.md）
+    │   └── 08_experiment_log.md               # Phase 3 播种的永久实验记录账本模板（EXPERIMENT_LOG.md）
     └── scripts/
         ├── proposal_tools.py                  # 纯标准库 CLI：初始化/对手解析/状态机/合并/校验/交接导出
         └── test_proposal_tools.py             # 离线单元测试套件
@@ -49,7 +51,7 @@ flowchart LR
 - **人机双文档解耦 + 双向同步修订**：
   - `research_design.md` 专为下游实验 Agent 对照执行而精简（**4 节单一事实源**，剥离论文排版草图、效度威胁长文与审稿 Q&A，零跨节重复）；
   - `研究设计总览.md`（≤ 300 行）专为人工快速阅读、把握全局实验安排与拍板核心决策生成；用户提出修改意见后，主控自动双向同步更新两份文档与交接文件。
-- **高效低冗余协商节奏（最高 12 轮）**：Phase 1 可行性辩论 ≤ 3 轮（严把方向关）→ 人类确认 → Phase 2 仅 **4 节（`S01`–`S04`）× 每节 ≤ 2 轮**（聚焦 `P0/P1` 实质硬伤，不为 `P2`/文案拖轮次）→ Phase 3 固定 1 轮全局一致性终审。
+- **高效低冗余且防膨胀的协商节奏**：Phase 1 可行性辩论 ≤ 3 轮 → 人类确认 → Phase 2 仅 **4 节（`S01`–`S04`）× 每节 ≤ 2 轮**（内嵌 HERO 范围红线 + Anchor/Simplicity Check 防过度防御膨胀，并强制留存原始审稿 Trace）→ Phase 3 全局终审 + Kill-Argument（`done ≠ accepted`，`BLOCK`/`PASS_WITH_FIXES`/`STALE` 均 fail-closed 拦截，遇非 `PASS` 须 1 轮定向复核签核）。
 - **跨模型对手确定性解析**：通过 `proposal-models.yaml`（可按本机需要建立不入库的 `proposal-models.local.yaml`）或 T3 Code `orchestrator_capabilities` 自动挑选**模型列表中首个与当前主控模型不同且可用的强推理模型**；对手模型严格只读，不修改项目文件。
 - **共享锚点账本防跨节漂移**：每定稿一节即同步更新 `proposal/02_global_contract.md`，并在全部分节完成后执行 1 轮跨节全局终审与确定性 `check --strict`。
 - **与既有工作流零冲突衔接**：所有模板和脚本放在 `.proposal-kit/` 而非 `.agents/`，后续接入 `t3-agent-workflow-template` 并运行 `check_workflow_consistency.py --strict-crlf` 时 **0 报错、0 告警**；自动生成 `handoff_to_t3.json` 与 `GLOSSARY_seed.md`。
