@@ -35,7 +35,7 @@ flowchart LR
     │   ├── 00_intake.md                       # Phase 0 约束与定位澄清模板
     │   ├── 01_feasibility_report.md           # Phase 1 文献核验账本与可行性报告模板
     │   ├── 02_section_blueprint.md            # Phase 2 精简 4 节 Agent 执行规格与研究类型适配器
-    │   ├── 03_debate_prompts.md               # 跨模型红蓝对抗辩论与只读审稿模板（<=3 / <=2 / 1 轮）
+    │   ├── 03_debate_prompts.md               # 跨模型红蓝对抗辩论与只读审稿模板（<=3 / <=2 / <=3 轮）
     │   ├── 04_handoff_to_t3.md                # Phase 2 S04 面向 t3 实验工作流的交接区模板
     │   ├── 05_glossary_seed.md                # Phase 3 面向 paper-writing-kit 的术语表种子模板
     │   ├── 06_human_overview.md               # Phase 3 面向人工阅读检阅的《研究设计总览.md》模板
@@ -51,7 +51,7 @@ flowchart LR
 - **人机双文档解耦 + 双向同步修订**：
   - `research_design.md` 专为下游实验 Agent 对照执行而精简（**4 节单一事实源**，剥离论文排版草图、效度威胁长文与审稿 Q&A，零跨节重复）；
   - `研究设计总览.md`（≤ 300 行）专为人工快速阅读、把握全局实验安排与拍板核心决策生成；用户提出修改意见后，主控自动双向同步更新两份文档与交接文件。
-- **高效低冗余且防膨胀的协商节奏**：Phase 1 可行性辩论 ≤ 3 轮 → 人类确认 → Phase 2 仅 **4 节（`S01`–`S04`）× 每节 ≤ 2 轮**（内嵌 HERO 范围红线 + Anchor/Simplicity Check 防过度防御膨胀，并强制留存原始审稿 Trace）→ Phase 3 全局终审 + Kill-Argument（`done ≠ accepted`，`BLOCK`/`PASS_WITH_FIXES`/`STALE` 均 fail-closed 拦截，遇非 `PASS` 须 1 轮定向复核签核）。
+- **高效低冗余且防膨胀的协商节奏**：Phase 1 可行性辩论 ≤ 3 轮 → 人类确认 → Phase 2 仅 **4 节（`S01`–`S04`）× 每节 ≤ 2 轮**（内嵌 HERO 范围红线 + Anchor/Simplicity Check 防过度防御膨胀，并强制留存原始审稿 Trace）→ Phase 3 全局终审 + Kill-Argument（≤ 3 轮，`done ≠ accepted`，`BLOCK`/`PASS_WITH_FIXES`/`STALE` 均 fail-closed 拦截；Round 2/3 在 Kill-Argument 闭合且仅余局部精确微修时支持 `PASS_WITH_PATCHES` + `assemble --finalize-patches` 带清单收口）。
 - **跨模型对手确定性解析**：通过 `proposal-models.yaml`（可按本机需要建立不入库的 `proposal-models.local.yaml`）或 T3 Code `orchestrator_capabilities` 自动挑选**模型列表中首个与当前主控模型不同且可用的强推理模型**；对手模型严格只读，不修改项目文件。
 - **共享锚点账本防跨节漂移**：每定稿一节即同步更新 `proposal/02_global_contract.md`，并在全部分节完成后执行 1 轮跨节全局终审与确定性 `check --strict`。
 - **与既有工作流零冲突衔接**：所有模板和脚本放在 `.proposal-kit/` 而非 `.agents/`，后续接入 `t3-agent-workflow-template` 并运行 `check_workflow_consistency.py --strict-crlf` 时 **0 报错、0 告警**；自动生成 `handoff_to_t3.json` 与 `GLOSSARY_seed.md`。
@@ -104,7 +104,7 @@ python3 .proposal-kit/scripts/proposal_tools.py init --title "你的研究暂定
 1. **Phase 0**：核对必要约束（缺失则至多问 1 轮紧凑问题）并写入 `proposal/00_intake.md`；
 2. **Phase 1**：执行带来源核验的文献调研 → 解析首个不同模型 → 开展 ≤ 3 轮可行性红蓝辩论 → 产出 `proposal/01_feasibility_report.md` 汇报给你确认；
 3. **Phase 2**（你确认可做后）：逐节独立细化 `S01`–`S04`，每节与对手模型进行 ≤ 2 轮协商定稿并锁定锚点；
-4. **Phase 3**：合并生成 Agent 执行版 `research_design.md` → 1 轮全局终审 → 导出交接文件 → 总结生成人读版 `研究设计总览.md`（≤ 300 行）并运行 `check --strict` 呈报给你审阅（如你提出修改要求，自动双向同步更新两份文档）。
+4. **Phase 3**：合并生成 Agent 执行版 `research_design.md` → ≤ 3 轮全局终审 + Kill-Argument（支持 R2/R3 `PASS_WITH_PATCHES` 带补丁收口）→ 导出交接文件 → 总结生成人读版 `研究设计总览.md`（≤ 300 行）并运行 `check --strict` 呈报给你审阅（如你提出修改要求，自动双向同步更新两份文档）。
 
 ### 3. 常用工具命令
 
@@ -118,8 +118,12 @@ python .proposal-kit/scripts/proposal_tools.py resolve-peer --orchestrator-provi
 # 合并已定稿的 4 节为根目录 research_design.md
 python .proposal-kit/scripts/proposal_tools.py assemble
 
-# 执行确定性完整性、跨节一致性与《研究设计总览.md》校验
+# 执行确定性完整性、跨节一致性与《研究设计总览.md》校验（可选 --audit-links 启用跨节 JSON/谓词静态核查）
 python .proposal-kit/scripts/proposal_tools.py check --strict
+python .proposal-kit/scripts/proposal_tools.py check --audit-links
+
+# 如用户在极端场景下明确授权扩展轮次上限，合法记录审计日志
+python .proposal-kit/scripts/proposal_tools.py extend-rounds --target global_audit --to 4 --reason "用户授权补充定向复核"
 
 # 导出下游 t3-agent-workflow-template 与 paper-writing-kit 交接产物
 python .proposal-kit/scripts/proposal_tools.py export-handoff --force

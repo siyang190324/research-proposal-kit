@@ -29,7 +29,8 @@ class TestYamlAndPeerResolution(unittest.TestCase):
         self.assertEqual(cfg["models"][1]["options"].get("reasoningEffort"), "high")
         self.assertEqual(cfg["models"][1]["options"].get("serviceTier"), "priority")
         self.assertEqual(cfg["debate_policy"]["max_rounds_per_section"], 2)
-        self.assertEqual(cfg["debate_policy"]["global_audit_max_rounds"], 2)
+        self.assertEqual(cfg["debate_policy"]["global_audit_max_rounds"], 3)
+        self.assertTrue(cfg["debate_policy"]["global_audit_allow_pass_with_patches"])
         self.assertTrue(cfg["debate_policy"]["enforce_hero_scope_limits"])
         self.assertTrue(cfg["debate_policy"]["save_raw_review_traces"])
 
@@ -558,6 +559,301 @@ class TestEndToEndLifecycle(unittest.TestCase):
             self.assertEqual(pt.main(["export-handoff", "--root", str(root), "--force"]), 0)
             handoff = json.loads((root / "proposal" / "handoff_to_t3.json").read_text(encoding="utf-8"))
             self.assertEqual(handoff["global_audit_status"], "user_synced")
+
+    def test_phase3_pass_with_patches_and_round3_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._prepare_assembled_project(root)
+
+            # PASS_WITH_PATCHES is rejected in Round 1 (must use PASS_WITH_FIXES so Round 2 verifies edits)
+            self.assertNotEqual(
+                pt.main(
+                    [
+                        "record-round",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "global_audit",
+                        "--round",
+                        "1",
+                        "--verdict",
+                        "PASS_WITH_PATCHES",
+                        "--peer",
+                        "codex/gpt-6.3-astra",
+                        "--summary",
+                        "premature soft close",
+                    ]
+                ),
+                0,
+            )
+
+            # Round 1 BLOCK -> fix -> Round 2 BLOCK -> fix -> Round 3 PASS_WITH_PATCHES
+            self.assertEqual(
+                pt.main(
+                    [
+                        "record-round",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "global_audit",
+                        "--round",
+                        "1",
+                        "--verdict",
+                        "BLOCK",
+                        "--peer",
+                        "codex/gpt-6.3-astra",
+                        "--summary",
+                        "R1 found 8 cross-section issues",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                pt.main(
+                    [
+                        "record-round",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "global_audit",
+                        "--round",
+                        "2",
+                        "--verdict",
+                        "BLOCK",
+                        "--peer",
+                        "codex/gpt-6.3-astra",
+                        "--summary",
+                        "R2 closed 6/8; 2 local regressions remain",
+                    ]
+                ),
+                0,
+            )
+            # Round 4 must be rejected (max_rounds == 3)
+            self.assertNotEqual(
+                pt.main(
+                    [
+                        "record-round",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "global_audit",
+                        "--round",
+                        "4",
+                        "--verdict",
+                        "PASS",
+                        "--peer",
+                        "codex/gpt-6.3-astra",
+                        "--summary",
+                        "overflow",
+                    ]
+                ),
+                0,
+            )
+            # Round 3 PASS_WITH_PATCHES requires --finalize-patches before check/export pass
+            self.assertEqual(
+                pt.main(
+                    [
+                        "record-round",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "global_audit",
+                        "--round",
+                        "3",
+                        "--verdict",
+                        "PASS_WITH_PATCHES",
+                        "--peer",
+                        "codex/gpt-6.3-astra",
+                        "--summary",
+                        "Kill-Argument closed; 1 deterministic local slice fix left",
+                    ]
+                ),
+                0,
+            )
+            # Still blocked until patches are actually applied & finalized
+            self.assertNotEqual(pt.main(["check", "--root", str(root)]), 0)
+            self.assertNotEqual(pt.main(["export-handoff", "--root", str(root)]), 0)
+
+            s03_path = root / "proposal" / "sections" / pt.SECTION_MAP["S03"][0]
+            s03_path.write_text("## 3. S03\nStep 0, Step 0.5, Exp 1 (applied final local patch).\n", encoding="utf-8")
+            self.assertEqual(
+                pt.main(
+                    [
+                        "assemble",
+                        "--root",
+                        str(root),
+                        "--finalize-patches",
+                        "--patch-note",
+                        "G-06: added [40:60] fallback slice",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(pt.main(["check", "--root", str(root), "--strict"]), 0)
+            self.assertEqual(pt.main(["export-handoff", "--root", str(root), "--force"]), 0)
+            handoff = json.loads((root / "proposal" / "handoff_to_t3.json").read_text(encoding="utf-8"))
+            self.assertEqual(handoff["global_audit_status"], "accepted_with_patches")
+            self.assertEqual(handoff["global_audit_final_patch_notes"], ["G-06: added [40:60] fallback slice"])
+
+            # Hard Gate 2 user-approved sync also works on top of accepted_with_patches
+            self.assertEqual(pt.main(["assemble", "--root", str(root), "--version", "v1.1", "--user-approved-sync"]), 0)
+            self.assertEqual(pt.main(["check", "--root", str(root), "--strict"]), 0)
+
+    def test_extend_rounds_disputed_patched_and_audit_links(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._prepare_assembled_project(root)
+
+            # 1. extend-rounds logs authorization & unlocks Round 4
+            self.assertNotEqual(
+                pt.main(
+                    [
+                        "extend-rounds",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "global_audit",
+                        "--to",
+                        "3",
+                        "--reason",
+                        "not larger than current cap",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                pt.main(
+                    [
+                        "extend-rounds",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "global_audit",
+                        "--to",
+                        "4",
+                        "--reason",
+                        "User authorized one extra targeted audit round",
+                    ]
+                ),
+                0,
+            )
+            st = pt.load_state(root)
+            self.assertEqual(st["global_audit"]["max_rounds"], 4)
+            self.assertEqual(len(st["global_audit"]["round_extensions"]), 1)
+            self.assertIn("Round Cap Extended", (root / st["global_audit"]["review_file"]).read_text(encoding="utf-8"))
+
+            # 2. DISPUTED on Phase 2 R2 cannot be disguised as ACCEPTED when freezing
+            self.assertEqual(
+                pt.main(
+                    [
+                        "record-round",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "S03",
+                        "--round",
+                        "2",
+                        "--verdict",
+                        "DISPUTED",
+                        "--peer",
+                        "codex/gpt-6.3-astra",
+                        "--summary",
+                        "1 minor gate detail open",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                pt.main(
+                    [
+                        "freeze-section",
+                        "--root",
+                        str(root),
+                        "--section",
+                        "S03",
+                        "--verdict",
+                        "ACCEPTED",
+                        "--unverified-patch",
+                        "S03-08: added AuthComp non-inferiority gate",
+                    ]
+                ),
+                0,
+            )
+            st = pt.load_state(root)
+            self.assertEqual(st["sections"]["S03"]["verdict"], "DISPUTED_PATCHED")
+            self.assertEqual(st["sections"]["S03"]["unverified_patches"], ["S03-08: added AuthComp non-inferiority gate"])
+            contract_txt = (root / "proposal" / "02_global_contract.md").read_text(encoding="utf-8")
+            self.assertIn("未复核 R2 后补丁", contract_txt)
+            self.assertIn("S03-08: added AuthComp non-inferiority gate", contract_txt)
+
+            # 3. Cross-section JSON drift & single-occurrence gate predicate advisories
+            s03_path = root / "proposal" / "sections" / pt.SECTION_MAP["S03"][0]
+            s04_path = root / "proposal" / "sections" / pt.SECTION_MAP["S04"][0]
+            s03_path.write_text(
+                "## 3. S03\nStep 0, Step 0.5, Exp 1 -> `results/exp1.json`, `results/exp2.json`.\nGate: `L1_Scale_Gate`.\n",
+                encoding="utf-8",
+            )
+            s04_path.write_text(
+                "## 4. S04\nL0 and L1 handoff. Outputs: `results/exp1.json`.\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(pt.main(["assemble", "--root", str(root)]), 0)
+            self.assertEqual(
+                pt.main(
+                    [
+                        "record-round",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "global_audit",
+                        "--round",
+                        "1",
+                        "--verdict",
+                        "PASS",
+                        "--peer",
+                        "codex/gpt-6.3-astra",
+                        "--summary",
+                        "ok",
+                    ]
+                ),
+                0,
+            )
+            # Default strict check stays green while emitting advisories; --audit-links --strict catches them!
+            self.assertEqual(pt.main(["check", "--root", str(root), "--strict"]), 0)
+            self.assertNotEqual(pt.main(["check", "--root", str(root), "--audit-links", "--strict"]), 0)
+
+            # Fixing S04 JSON parity and defining L1_Scale_Gate clears --audit-links --strict
+            s03_path.write_text(
+                "## 3. S03\nStep 0, Step 0.5, Exp 1 -> `results/exp1.json`, `results/exp2.json`.\n"
+                "定义 `L1_Scale_Gate` := 跨规模通过。门禁：`L1_Scale_Gate`。\n",
+                encoding="utf-8",
+            )
+            s04_path.write_text(
+                "## 4. S04\nL0 and L1 handoff. Outputs: `results/exp1.json`, `results/exp2.json`.\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(pt.main(["assemble", "--root", str(root)]), 0)
+            self.assertEqual(
+                pt.main(
+                    [
+                        "record-round",
+                        "--root",
+                        str(root),
+                        "--target",
+                        "global_audit",
+                        "--round",
+                        "2",
+                        "--verdict",
+                        "PASS",
+                        "--peer",
+                        "codex/gpt-6.3-astra",
+                        "--summary",
+                        "re-verified",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(pt.main(["check", "--root", str(root), "--audit-links", "--strict"]), 0)
 
     def test_phase3_review_unavailable_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:

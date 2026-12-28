@@ -26,12 +26,12 @@
 
 ## 2. Stage 1 → Stage 2 无缝交接规程（Proposal → T3 Experiment）
 
-当 Stage 1 完成 Phase 3 终审签核（`global_audit` 为 `accepted` 且未 `STALE`）、生成 `研究设计总览.md` 并经用户确认、运行 `proposal_tools.py check --strict` 通过且执行 `proposal_tools.py export-handoff` 后，按以下 5 步切换并推进实验阶段：
+当 Stage 1 完成 Phase 3 终审签核（`global_audit` 为 `accepted` 或 `accepted_with_patches` 且未 `STALE`）、生成 `研究设计总览.md` 并经用户确认、运行 `proposal_tools.py check --strict` 通过且执行 `proposal_tools.py export-handoff` 后，按以下 5 步切换并推进实验阶段：
 
 ### 第 1 步：核对交付件与进度活文档齐全
 - [ ] 根目录 `research_design.md`（版本号 `v1.0`，精简 4 节 Agent 执行契约，含 §4「下游 T3 实验工作流交接区」）
 - [ ] 根目录 `研究设计总览.md`（≤ 300 行，已与 `research_design.md` 同步并经人工检阅确认）
-- [ ] `proposal/handoff_to_t3.json`（机器可读的阶段列表、RQ 清单、`global_audit_status: accepted`、执行门禁与首单建议）
+- [ ] `proposal/handoff_to_t3.json`（机器可读的阶段列表、RQ 清单、`global_audit_status: accepted | accepted_with_patches`、执行门禁与首单建议）
 - [ ] `proposal/GLOSSARY_seed.md`（从 S02 自动提取的符号、术语与统计单位初始定义）
 - [ ] `experiment/EXPERIMENT_TRACKER.md`（动态实验进度看板）与 `experiment/EXPERIMENT_LOG.md`（永久实验记录账本）
 

@@ -6,7 +6,7 @@
 > - **审稿独立性原则**：向对手仅传递**文件路径、客观约束与原始 `git diff`**，严禁在 Prompt 中夹带主控对草案的“自我解读、辩护式摘要或诱导性提问”；对手必须直接读取原文件独立判断；
 > - **原始 Trace 留痕**：每轮结束后将发送给对手的完整 Prompt 与对手**逐字原始回复**落盘，通过 `proposal_tools.py record-round --prompt-file <p> --response-file <r> --thread-id <tid> ...` 自动归档至 `proposal/reviews/traces/<target>/r<N>/`；
 > - 同阶段/同章节的后续轮次优先通过 `t3_thread_send` 发往本节对手模型的 `childThreadId`；每进入新章节或进入 Phase 3 全局终审必须发起**全新的** `delegate_task`；
-> - **轮次硬上限**：Phase 1 可行性辩论 **≤ 3 轮**；Phase 2 单节协商（`S01`–`S04`）**每节 ≤ 2 轮**；Phase 3 全局终审 **1 轮 + 非 `PASS` 时至多 1 轮定向复核**；
+> - **轮次硬上限**：Phase 1 可行性辩论 **≤ 3 轮**；Phase 2 单节协商（`S01`–`S04`）**每节 ≤ 2 轮**；Phase 3 全局终审 **≤ 3 轮**（Round 1 完整终审 + 非 `PASS` 时至多 2 轮定向复核，Round 2/3 支持 `PASS_WITH_PATCHES` 带补丁收口）；
 > - 本文件外层模板使用四反引号围栏（```` ```` ````），避免内部三反引号提前闭合。
 
 ---
@@ -17,12 +17,13 @@
 
 ````text
 === 审稿提议范围红线（Scope Limits：约束你“提议什么”，不限制你“查什么”）===
-凡是当前草案中真实存在的科学漏洞、数据泄漏、统计口径错位、关键基线缺失或不可执行缺陷，一律如实报告。但在提出修改建议时严守以下 5 条：
+凡是当前草案中真实存在的科学漏洞、数据泄漏、统计口径错位、关键基线缺失或不可执行缺陷，一律如实报告。但在提出修改建议时严守以下 6 条：
 1. 这是科研实验方案，不是安全攻防系统设计。假设执行者是合作的研究人员而非恶意攻击者——欢迎科学严谨性核查，禁止过度防御设计。
 2. 禁止无实证依据地提议叠加额外哈希指纹、多层容器隔离、冗余兼容包装、重复校验脚手架或无人维护的复杂评分表（仅当现有机制确实存在真实缺陷时才可指正）。
 3. 坚持最小充分机制：优先指出哪些组件、实验或对照可以删除、合并或简化；不要为了“看起来全面”而堆叠平行贡献或边缘切片。
 4. 禁止 corner-case 强迫症：极端罕见的边缘编码、毫秒级竞态或脱离当前数据/模型分布的假设场景，除非能指出在本方案条件下实际会发生，否则不得定级为 P0/P1。
 5. 满足科学严谨与可执行标准时请直言 ACCEPT / PASS，严禁为凑条数或润色措辞制造 P0/P1。
+6. 简洁回退优先（Anti-Over-Formalization）：对于极低概率的极端分布或退化分支（如所有代表格碰巧落入同一档位、某单向干预缺乏行为对照），优先建议简单显式的降级处理（仅作描述性报告、固定默认回退或停机上报），禁止堆叠多层嵌套切片或复杂特例布尔公式，以免方案自我矛盾。
 ````
 
 ---
@@ -127,12 +128,13 @@ FINAL_NOTE:
 5. **边界与可证伪性**：是否明确标注待实证假说、成功/失败解读、量化门禁与声明红线？
 
 === 审稿提议范围红线（Scope Limits：约束你“提议什么”，不限制你“查什么”）===
-凡是当前草案中真实存在的科学漏洞、数据泄漏、统计口径错位、关键基线缺失或不可执行缺陷，一律如实报告。但在提出修改建议时严守以下 5 条：
+凡是当前草案中真实存在的科学漏洞、数据泄漏、统计口径错位、关键基线缺失或不可执行缺陷，一律如实报告。但在提出修改建议时严守以下 6 条：
 1. 这是科研实验方案，不是安全攻防系统设计。假设执行者是合作的研究人员而非恶意攻击者——欢迎科学严谨性核查，禁止过度防御设计。
 2. 禁止无实证依据地提议叠加额外哈希指纹、多层容器隔离、冗余兼容包装、重复校验脚手架或无人维护的复杂评分表（仅当现有机制确实存在真实缺陷时才可指正）。
 3. 坚持最小充分机制：优先指出哪些组件、实验或对照可以删除、合并或简化；不要为了“看起来全面”而堆叠平行贡献或边缘切片。
 4. 禁止 corner-case 强迫症：极端罕见的边缘场景，除非能指出在本方案条件下实际会发生，否则不得定级为 P0/P1。
 5. 满足科学严谨与可执行标准时请直言 ACCEPT，严禁为凑条数或润色措辞制造 P0/P1。
+6. 简洁回退优先（Anti-Over-Formalization）：对于极低概率的极端分布或退化分支，优先建议简单显式的降级处理（仅作描述性报告、固定默认回退或停机上报），禁止堆叠多层嵌套切片或复杂特例布尔公式，以免方案自我矛盾。
 
 # 强制输出格式
 ```text
@@ -191,7 +193,7 @@ REMAINING_DISAGREEMENTS_FOR_USER:
 
 ---
 
-## 模板 C：Phase 3 全局一致性终审与定向复核（1 轮 + 非 `PASS` 时至多 1 轮复核）
+## 模板 C：Phase 3 全局一致性终审与定向复核（≤ 3 轮，支持 R2/R3 带补丁收口）
 
 ### C1. Round 1（完整全局终审 + 单一 Kill-Argument 压力测试）
 
@@ -208,7 +210,7 @@ REMAINING_DISAGREEMENTS_FOR_USER:
 # 必读原始文件（请亲自读取）
 - 完整方案终稿：`<项目根目录>/research_design.md`
 - 约束基线：`<项目根目录>/proposal/00_intake.md`
-- 冻结锚点账本：`<项目根目录>/proposal/02_global_contract.md`
+- 冻结锚点账本：`<项目根目录>/proposal/02_global_contract.md`（**若其中存在 `[未复核 R2 后补丁 — Phase 3 C1 优先首查]` 条目，请作为首查重点核验**）
 
 # 五大必查维度
 1. **RQ ↔ Exp ↔ JSON 产出闭环**：每个 RQ 与 Anti-claim 是否都有明确实验与精确输出 JSON 账本支撑？是否存在悬空实验或缺失产出？
@@ -223,7 +225,7 @@ REMAINING_DISAGREEMENTS_FOR_USER:
 # 强制输出格式
 ```text
 PHASE: 3_GLOBAL_AUDIT
-ROUND: 1/2
+ROUND: 1/3
 VERDICT: PASS | PASS_WITH_FIXES | BLOCK
 SINGLE_KILL_ARGUMENT:
 <一段 <= 200 字的单一最致命拒稿理由（指出精确章节/假设缺口）；若无致命拒稿线请写 NONE>
@@ -234,11 +236,13 @@ READY_FOR_T3_HANDOFF: YES | NO (<一句话说明>)
 ```
 ````
 
-### C2. Round 2（定向复核 — 仅当 Round 1 返回 `BLOCK` 或 `PASS_WITH_FIXES` 时触发）
+### C2. Round 2 / Round 3（定向复核与收口 — 仅当上轮返回 `BLOCK` 或 `PASS_WITH_FIXES` 时触发）
+
+> **主控发复核前强制自检（Pre-Reaudit Self-Check）**：修订 `proposal/sections/` 后、发送 C2 前必须先做两步零成本核对：① 对本轮修改涉及的每个核心谓词、符号、阈值或文件名全扫 `proposal/sections/*.md` 与 `proposal/02_global_contract.md`，确认无旧口径残留、不等号写反或压缩丢定义；② 运行 `python .proposal-kit/scripts/proposal_tools.py check --audit-links` 排查跨节 JSON 漂移与孤立门禁谓词。
 
 ````markdown
-# 任务目标（Phase 3 全局终审定向复核 | 第 2 / 2 轮 [强制签核关口] | 严格只读审稿）
-Round 1 返回非 `PASS` 结论。主控已按上轮阻塞项修订 `proposal/sections/` 并重新合并生成最新 `research_design.md`。根据 `done ≠ accepted` 原则，主控不得自审放行，现请你**直接读取最新 `research_design.md` 与原始 diff**，**仅复核 Round 1 提出的 P0/P1 项与致命 Kill-Argument 是否真正关闭**（严禁发散引入全新无关议题）。
+# 任务目标（Phase 3 全局终审定向复核 | 第 <2/3> / 3 轮 | 严格只读审稿）
+上轮返回非 `PASS` 结论。主控已按上轮阻塞项修订 `proposal/sections/` 并重新合并生成最新 `research_design.md`。根据 `done ≠ accepted` 原则，主控不得对致命问题自审放行，现请你**直接读取最新 `research_design.md` 与原始 diff**，**仅复核上轮提出的 P0/P1 项与致命 Kill-Argument 是否真正关闭**（严禁发散引入全新无关议题）。
 
 # 严格只读红线
 - 工作目录：`<项目根目录绝对路径>`
@@ -246,22 +250,29 @@ Round 1 返回非 `PASS` 结论。主控已按上轮阻塞项修订 `proposal/se
 
 # 必读原始文件与改动
 - 最新完整方案：`<项目根目录>/research_design.md`
-- 上轮终审原始记录：`<项目根目录>/proposal/reviews/phase3_global_audit.md`（及 `proposal/reviews/traces/global_audit/r1/response.md`）
+- 上轮终审原始记录：`<项目根目录>/proposal/reviews/phase3_global_audit.md`（及 `proposal/reviews/traces/global_audit/r<N-1>/response.md`）
 - 本轮原始 Diff：
 ```diff
 <粘贴 git diff 关键片段，或写“请直接核验最新 research_design.md 对应条款”>
 ```
 
+# 三态裁决标准（防机械死锁）
+- **`PASS`**：所有上轮 P0/P1 与 Kill-Argument 均已关闭且无新 P0，直接签核放行。
+- **`PASS_WITH_PATCHES`（推荐软收口）**：核心 Kill-Argument 已关闭、无新 P0 架构崩溃，仅余 **≤ 2 处确定性、局部/机械可修微瑕**（如单处不等号、漏同步一行参数、单一边界切片规则），且你能给出**无需再讨论的精确改法**。主控按精确改法同步修完并运行 `assemble --finalize-patches`（同时在 `研究设计总览.md` 透明列明微修清单交人工检阅）即可收口，不浪费额外轮次。
+- **`BLOCK`**：核心 Kill-Argument 仍未解决、存在实质性方法/统计硬伤，或改稿引入新的 P0 矛盾（若本轮为第 2 轮将触发第 3 轮终局复核；若第 3 轮仍 `BLOCK` 将停机交用户裁决）。
+
 # 强制输出格式
 ```text
 PHASE: 3_GLOBAL_AUDIT
-ROUND: 2/2
-VERDICT: PASS | BLOCK
+ROUND: <2/3>/3
+VERDICT: PASS | PASS_WITH_PATCHES | BLOCK
 ITEM_STATUS:
 - <G-01>: CLOSED | OPEN (<一句话理由>)
 - <KILL_ARGUMENT>: CLOSED | OPEN (<一句话理由>)
+FINAL_REQUIRED_PATCHES:
+- <仅当 VERDICT 为 PASS_WITH_PATCHES 时填写 1–2 条精确可执行的局部修法；否则写 None>
 NEW_CRITICAL_ISSUES:
 - <仅当修订本身引入新 P0 矛盾时填写，否则写 None>
-READY_FOR_T3_HANDOFF: YES | NO (<一句话说明>)
+READY_FOR_T3_HANDOFF: YES | YES_AFTER_PATCHES | NO (<一句话说明>)
 ```
 ````

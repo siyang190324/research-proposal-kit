@@ -5,8 +5,8 @@
 > **核心原则**：
 > 1. **先证可行，再做细化**：未经真凭实据的文献调研、跨模型辩论与用户确认，绝不跳过直接写完整实验方案。
 > 2. **4 节高密度单一事实源，拒绝冗长与跨节重复**：`research_design.md` 后续仅供下游实验 Agent 对照执行，只保留执行所需的硬契约（问题/协议/红线、基准/模型/指标/符号、分阶段实验与门禁、预算/防污染/T3 交接），剥离论文版面规划、长篇效度威胁与审稿 Q&A 等非执行内容。
-> 3. **精简轮次，直击硬伤与防过度防御**：Phase 1 可行性辩论 **≤ 3 轮**，Phase 2 每节协商 **≤ 2 轮**（仅 `P0/P1` 实质硬伤可触发第 2 轮，引入 HERO 范围红线约束对手提议、防方案膨胀），Phase 3 全局终审 **1 轮 + 单一 Kill-Argument**（仅当出现 `BLOCK` / `PASS_WITH_FIXES` 时触发 1 轮定向复核，严格区分 `done` 与 `accepted`，禁止自审放行）。
-> 4. **人机双文档同源闭环 + 实验进度活文档**：在 `research_design.md` 终审 `PASS` 后，总结生成面向人工检阅决策的 `研究设计总览.md`（≤ 300 行）并初始化实验进度活文档（`experiment/EXPERIMENT_TRACKER.md` 与 `experiment/EXPERIMENT_LOG.md`）；用户基于总览提出修改要求时，**双向同步修订**两份文档与下游交接产物，确保零漂移。
+> 3. **精简轮次，直击硬伤与防过度防御**：Phase 1 可行性辩论 **≤ 3 轮**，Phase 2 每节协商 **≤ 2 轮**（仅 `P0/P1` 实质硬伤可触发第 2 轮，引入 HERO 范围红线约束对手提议、防方案膨胀），Phase 3 全局终审 **≤ 3 轮**（Round 1 完整终审 + Kill-Argument；非 `PASS` 时触发 Round 2/3 定向复核，严格区分 `done` 与 `accepted`；Round 2/3 在核心 Kill-Argument 已闭环且仅余 ≤ 2 处局部精确微修时支持 `PASS_WITH_PATCHES` 带补丁收口，避免机械死锁）。
+> 4. **人机双文档同源闭环 + 实验进度活文档**：在 `research_design.md` 终审签核（`accepted` / `accepted_with_patches`）后，总结生成面向人工检阅决策的 `研究设计总览.md`（≤ 300 行）并初始化实验进度活文档（`experiment/EXPERIMENT_TRACKER.md` 与 `experiment/EXPERIMENT_LOG.md`）；用户基于总览提出修改要求时，**双向同步修订**两份文档与下游交接产物，确保零漂移。
 
 ---
 
@@ -40,7 +40,7 @@
 不同阶段执行差异化轮次上限（具体 Prompt 模板见 `.proposal-kit/templates/03_debate_prompts.md`）：
 - **Phase 1（可行性辩论）**：**最多 3 轮**（`max_rounds = 3`，定方向阶段充分排雷）；
 - **Phase 2（单节独立细化，`S01`–`S04`）**：**每节最多 2 轮**（`max_rounds = 2`，直击 `P0/P1` 实质硬伤）；
-- **Phase 3（全局一致性终审）**：**1 轮完整终审 + Kill-Argument**；若返回 `PASS` 即 1 轮收口；仅当返回 `BLOCK` 或 `PASS_WITH_FIXES`（需改稿并重新 `assemble`）时，触发 **第 2 轮定向复核（Targeted Re-audit）**，确保修改后的最新文本经过跨模型签核（`done ≠ accepted`）。
+- **Phase 3（全局一致性终审）**：**最多 3 轮**（`max_rounds = 3`）：Round 1 为完整终审 + Kill-Argument；若返回 `PASS` 即 1 轮收口；若返回 `BLOCK` 或 `PASS_WITH_FIXES`，主控改稿并重新 `assemble` 后触发 **Round 2 定向复核**（必要时至多进入 **Round 3 终局收口**）。Round 2/3 若核心 Kill-Argument 已关闭、无新 P0 架构崩溃且仅余 1–2 处局部精确微修，对手可给出 **`PASS_WITH_PATCHES`**，主控按建议完成微修并运行 `assemble --finalize-patches` 带清单收口（同步呈报 `研究设计总览.md` 供人工检阅）；若仍存致命未决 `BLOCK` 则 fail-closed 停机交用户裁决。
 
 | 轮次 | 主控动作 | 对手模型要求 | 终止条件 |
 | --- | --- | --- | --- |
@@ -111,7 +111,8 @@
 4. **定稿与锁定锚点**：
    - 将定稿写回 `proposal/sections/<S0X_*.md>`；
    - 将本章冻结锚点追加至 `proposal/02_global_contract.md`；
-   - 运行 `proposal_tools.py freeze-section --section <S0X>` 更新状态机，并在 `proposal/reviews/<S0X>.md` 留存辩论摘要。
+   - 运行 `proposal_tools.py freeze-section --section <S0X>` 更新状态机，并在 `proposal/reviews/<S0X>.md` 留存辩论摘要；
+   - **显式标记 R2 后未复核补丁**：若本节 Round 2 返回 `DISPUTED` 且主控在 R2 之后做了实质修订再冻结，`freeze-section` 会自动将冻结结论记为 `DISPUTED_PATCHED`（禁止伪装成 `CONSENSUS`/`ACCEPTED`），主控须通过 `--unverified-patch "<改动摘要>"` 将 R2 后补丁写入 `proposal/02_global_contract.md`，供 Phase 3 Round 1 优先首查。
 5. **用户节奏**：若用户指定 `per_section` 模式，每节定稿后简报确认；默认 `milestone` 模式则全部 4 节定稿并完成 Phase 3 后，经 `研究设计总览.md` 一次性呈报用户检阅。
 
 ---
@@ -121,14 +122,19 @@
 **目的**：交付两份同源互补的最终文档——仅供 Agent 执行的 `research_design.md` 与仅供人工检阅拍板的 `研究设计总览.md`，并完成下游交接与用户修改同步。
 
 1. **确定性合并**：运行 `python .proposal-kit/scripts/proposal_tools.py assemble`，将 `S01..S04` 合并为根目录 `research_design.md`（版本号 `v1.0`，同时记录内容 SHA-256）。
-2. **跨节全局只读终审 + Kill-Argument（`done ≠ accepted`，禁自审放行）**：
-   - **Round 1（完整全局终审 + 单一 Kill-Argument）**：发起全新只读 `delegate_task`（模板 C1，仅传文件路径），专查 5 类跨节问题（RQ↔Exp↔JSON 闭环、符号/术语唯一性、数据划分防泄漏一致性、算力与工作量总账一致性、声明边界与下游 T3 可施工性），并额外产出 **≤ 200 字的单一最致命拒稿理由（Single Kill Argument）**。
-   - **严格状态闭环（禁止 `BLOCK` 或 `STALE` 放行）**：
-     - 若 Round 1 返回 `PASS`：`global_audit` 直接签核为 `accepted` 并绑定当前 `research_design.md` 的 SHA-256，无需第 2 轮；
-     - 若 Round 1 返回 `BLOCK` 或 `PASS_WITH_FIXES`：主控按意见修正 `proposal/sections/` 并重新 `assemble`（此时旧审稿哈希自动失效标为 `STALE`），**必须发起 Round 2 定向复核（模板 C2）**，仅针对上轮 P0/P1 项、Kill-Argument 与原始 `git diff` 核验。仅当 Round 2 返回 `PASS` 且哈希与当前 `research_design.md` 一致时，方可视为 `accepted`；未获 `PASS` 前，`proposal_tools.py check` 与 `export-handoff` 默认 fail-closed 拦截。
+2. **跨节全局只读终审 + Kill-Argument（≤ 3 轮，`done ≠ accepted` + 带补丁收口）**：
+   - **Round 1（完整全局终审 + 单一 Kill-Argument）**：发起全新只读 `delegate_task`（模板 C1，仅传文件路径），专查 5 类跨节问题（RQ↔Exp↔JSON 闭环、符号/术语唯一性、数据划分防泄漏一致性、算力与工作量总账一致性、声明边界与下游 T3 可施工性）并优先核查 `02_global_contract.md` 中标注为 `[未复核 R2 后补丁]` 的条款，同时产出 **≤ 200 字的单一最致命拒稿理由（Single Kill Argument）**。
+   - **发复核前强制跨节自检（Pre-Reaudit Self-Check）**：在 Round 1/2 改稿后、提交下一轮定向复核前，主控必须执行两项零成本自检：① 对本轮修改涉及的每个核心谓词、符号、阈值或文件名，在 `proposal/sections/*.md` 与 `proposal/02_global_contract.md` 中执行全文检索，逐行确认无旧口径残留、不等号反转或压缩漏定义；② 运行 `python .proposal-kit/scripts/proposal_tools.py check --audit-links` 排查跨节 JSON 产出漂移与孤立未定义门禁谓词，修复后再发复核。
+   - **严格状态闭环与软收口规则（禁止未审放行或 `BLOCK`/`STALE` 跳过）**：
+     - 若 Round 1 返回 `PASS`：`global_audit` 直接签核为 `accepted` 并绑定当前 `research_design.md` 的 SHA-256，无需后续轮次；
+     - 若 Round 1 返回 `BLOCK` 或 `PASS_WITH_FIXES`：主控按意见修正 `proposal/sections/`、完成上述跨节自检并重新 `assemble`（此时旧审稿哈希自动失效标为 `STALE`），**必须发起 Round 2 定向复核（模板 C2）**，仅针对上轮 P0/P1 项、Kill-Argument 与原始 `git diff` 核验；
+     - **Round 2 / Round 3 定向复核与收口**：
+       - 返回 **`PASS`**：直接签核为 `accepted`，结束终审；
+       - 返回 **`PASS_WITH_PATCHES`**（仅当核心 Kill-Argument 已关闭、无新 P0 硬伤、仅余 1–2 处确定性局部/机械微修且对手已给精确改法时）：主控按精确要求修订 `proposal/sections/`，运行 `assemble --finalize-patches --patch-note "<微修摘要>"` 将终审状态锁定为 `accepted_with_patches`（绑定新哈希，并将最终微修清单明列于 `研究设计总览.md` 供人工确认），无需再耗下一轮；
+       - 返回 **`BLOCK` / `PASS_WITH_FIXES`**：若尚在 Round 2，主控继续修复并触发 **Round 3 终局复核**；若 Round 3 仍为 `BLOCK`（存在致命架构/Kill-Argument 未闭合），`proposal_tools.py check` 与 `export-handoff` 保持 fail-closed 拦截，停机交人工决策（若用户明确授权追加复核轮次，主控须通过 `proposal_tools.py extend-rounds --target global_audit --to <N> --reason "<用户授权理由>"` 合法记账，严禁手改状态文件或覆盖历史 Trace）。
 3. **导出下游交接产物与实验进度活文档**：
-   - 在 `global_audit` 达成 `accepted` 后，运行 `python .proposal-kit/scripts/proposal_tools.py export-handoff --force` 导出：
-     - `proposal/handoff_to_t3.json`（含 `design_document_sha256`、`global_audit_status: accepted` 及 Stage 2 门禁契约）；
+   - 在 `global_audit` 达成 `accepted` 或 `accepted_with_patches` 后，运行 `python .proposal-kit/scripts/proposal_tools.py export-handoff --force` 导出：
+     - `proposal/handoff_to_t3.json`（含 `design_document_sha256`、`global_audit_status`、`global_audit_final_patch_notes` 及 Stage 2 门禁契约）；
      - `proposal/GLOSSARY_seed.md`（从 `S02` 唯一符号术语表自动提取）；
      - **两份轻量实验进度活文档**（仅首次不存在时自动播种，绝不覆盖已有实验记录）：`experiment/EXPERIMENT_TRACKER.md`（执行进度看板 `TODO/RUNNING/DONE/STUCK`）与 `experiment/EXPERIMENT_LOG.md`（永久实验记录与复现命令账本）。
 4. **生成面向人工阅读检阅的 `研究设计总览.md`（≤ 300 行）**：
@@ -154,6 +160,6 @@
 1. **禁止编造文献与数据**：Phase 1 未经检索核验的论文不得作为定论依据；方案中的预期趋势必须显式标注为待实证假说。
 2. **严禁越过两道人工门禁**：Phase 1 可行性确认前禁入 Phase 2；Phase 3 必须交付 `研究设计总览.md` 供人工检阅并支持双向同步修订。
 3. **严禁单次通写全篇**：Phase 2 必须按 `S01`–`S04` 逐节写入独立文件、逐节协商、逐节冻结。
-4. **严禁突破轮次上限与自审放行**：Phase 1 ≤ 3 轮；Phase 2 每节 ≤ 2 轮；Phase 3 全局终审 1 轮 + 非 `PASS` 时至多 1 轮定向复核。严禁在 `global_audit` 为 `BLOCK` / `PASS_WITH_FIXES` / `STALE` / `REVIEW_UNAVAILABLE` 时强行导出交接或由主控自审放行。
+4. **严禁突破轮次上限与自审放行**：Phase 1 ≤ 3 轮；Phase 2 每节 ≤ 2 轮；Phase 3 全局终审 ≤ 3 轮（Round 1 完整终审 + 非 `PASS` 时至多 2 轮定向复核，Round 2/3 允许在 Kill-Argument 闭合且仅余局部精确微修时以 `PASS_WITH_PATCHES` + `assemble --finalize-patches` 收口；仅在用户明确授权时方可通过 `extend-rounds` 合法扩展轮次上限并留痕）。严禁在 `global_audit` 为 `BLOCK` / `PASS_WITH_FIXES` / `STALE` / `REVIEW_UNAVAILABLE` / `awaiting_final_patches` 时强行导出交接或由主控自审放行。
 5. **严禁明文凭据**：任何方案文档、配置文件与脚本中均禁止写入 API Key、Token 或密码。
 6. **尊重下游工作流隔离**：本工作流所有脚本与模板位于 `.proposal-kit/`，严禁向 `.agents/scripts/` 或 `.agents/skills/` 写入未在 `t3-agent-workflow-template` 登记的文件。

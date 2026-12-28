@@ -45,10 +45,52 @@ VALID_ROUND_VERDICTS = {
     "REJECT",
     "CONSENSUS",
     "DISPUTED",
+    "DISPUTED_PATCHED",
     "PASS",
+    "PASS_WITH_PATCHES",
     "PASS_WITH_FIXES",
     "BLOCK",
     "REVIEW_UNAVAILABLE",
+}
+
+ADVISORY_IGNORE_PREDICATES = {
+    "PASS_WITH_FIXES",
+    "PASS_WITH_PATCHES",
+    "CONDITIONAL_GO",
+    "NO_GO",
+    "REVIEW_UNAVAILABLE",
+    "DISPUTED_PATCHED",
+    "FATAL_UNRESOLVED",
+    "PARTIALLY_MITIGATED",
+    "COVERED_BY_DESIGN",
+    "READY_FOR_T3_HANDOFF",
+    "SINGLE_KILL_ARGUMENT",
+    "KILL_ARGUMENT_STATUS",
+    "CROSS_SECTION_ISSUES",
+    "NEW_CRITICAL_ISSUES",
+    "FINAL_REQUIRED_PATCHES",
+    "OVERALL_SUMMARY",
+    "DRIFT_WARNING",
+    "SIMPLIFICATION_OPPORTUNITIES",
+    "ANCHOR_CONFLICTS",
+    "ITEM_STATUS",
+    "FINAL_NOTE",
+    "REMAINING_DISAGREEMENTS_FOR_USER",
+    "SUGGESTED_FEASIBILITY",
+    "YES_AFTER_PATCHES",
+    "SHA_256",
+    "CUDA_OOM",
+    "NO_FEASIBLE_CANDIDATE",
+}
+
+INFRA_JSON_BASENAMES = {
+    "handoff_to_t3.json",
+    "workflow_state.json",
+    "queue_state.json",
+    "master_ledger.json",
+    "meta.json",
+    "config.json",
+    "workflow-meta.json",
 }
 
 SECRET_PATTERNS = [
@@ -102,7 +144,7 @@ def _evaluate_global_audit(root: Path, st: dict[str, Any]) -> tuple[str, list[st
 
     ga = st.get("global_audit") or {}
     ga_rounds = int(ga.get("rounds_used", 0))
-    ga_max = int(ga.get("max_rounds", 2))
+    ga_max = int(ga.get("max_rounds", 3))
     ga_verdict = str(ga.get("verdict") or "").upper()
     assembled_rel = st.get("assembled_file")
     assembled_path = (root / assembled_rel) if assembled_rel else None
@@ -113,14 +155,14 @@ def _evaluate_global_audit(root: Path, st: dict[str, Any]) -> tuple[str, list[st
     if ga_verdict in ("BLOCK", "REVIEW_UNAVAILABLE"):
         errors.append(
             f"Phase 3 global_audit verdict is '{ga_verdict}' (unaccepted); "
-            "resolve all blocking issues and pass Round 2 targeted re-audit before handoff"
+            f"resolve all blocking issues and pass targeted re-audit (up to {ga_max} rounds) before handoff"
         )
         return "blocked", errors, warnings
 
     if ga_verdict == "PASS_WITH_FIXES":
         errors.append(
             "Phase 3 global_audit verdict is 'PASS_WITH_FIXES' (unaccepted); "
-            "apply fixes, re-run assemble, and pass Round 2 targeted re-audit to obtain PASS"
+            f"apply fixes, re-run assemble, and pass targeted re-audit (up to {ga_max} rounds) to obtain PASS or PASS_WITH_PATCHES"
         )
         return "needs_fix", errors, warnings
 
@@ -149,10 +191,40 @@ def _evaluate_global_audit(root: Path, st: dict[str, Any]) -> tuple[str, list[st
                 errors.append(
                     f"Phase 3 global_audit is STALE: {assembled_rel} changed after last PASS audit "
                     f"(audited={audited_sha[:19]}..., current={current_sha[:19]}...); "
-                    "re-run Round 2 targeted re-audit (or 'assemble --user-approved-sync' for user-authorized scope/budget trim)"
+                    "re-run targeted re-audit (or 'assemble --user-approved-sync' for user-authorized scope/budget trim)"
                 )
                 return "stale", errors, warnings
         return "accepted", errors, warnings
+
+    if ga_verdict == "PASS_WITH_PATCHES":
+        if ga.get("status") == "provisional":
+            errors.append(
+                "Phase 3 global_audit PASS_WITH_PATCHES was recorded by a same-family reviewer (provisional); "
+                "cross-family reviewer acceptance is required"
+            )
+            return "provisional", errors, warnings
+
+        patched_sha = ga.get("patched_sha256")
+        if not patched_sha:
+            errors.append(
+                "Phase 3 global_audit verdict is 'PASS_WITH_PATCHES' (awaiting final patches); "
+                "apply the reviewer's exact local patches and run 'assemble --finalize-patches' before handoff"
+            )
+            return "awaiting_final_patches", errors, warnings
+
+        if assembled_path is not None and assembled_path.is_file():
+            current_sha = _sha256_file(assembled_path)
+            user_sync_sha = st.get("user_sync_sha256")
+            if current_sha != patched_sha:
+                if user_sync_sha and user_sync_sha == current_sha:
+                    return "user_synced", errors, warnings
+                errors.append(
+                    f"Phase 3 global_audit is STALE: {assembled_rel} changed after '--finalize-patches' "
+                    f"(patched={patched_sha[:19]}..., current={current_sha[:19]}...); "
+                    "re-run targeted re-audit (or 'assemble --user-approved-sync' for user-authorized scope/budget trim)"
+                )
+                return "stale", errors, warnings
+        return "accepted_with_patches", errors, warnings
 
     errors.append(f"Phase 3 global_audit has unrecognized verdict '{ga_verdict}'")
     return "blocked", errors, warnings
@@ -552,6 +624,8 @@ def cmd_init(args: argparse.Namespace) -> int:
             "max_rounds": 2,
             "verdict": None,
             "rounds": [],
+            "round_extensions": [],
+            "unverified_patches": [],
             "frozen_at": None,
         }
 
@@ -574,16 +648,20 @@ def cmd_init(args: argparse.Namespace) -> int:
             "rounds_used": 0,
             "max_rounds": 3,
             "rounds": [],
+            "round_extensions": [],
             "review_file": f"{PROPOSAL_DIR_NAME}/reviews/phase1_feasibility.md",
         },
         "sections": sections_state,
         "global_audit": {
             "status": "pending",
             "rounds_used": 0,
-            "max_rounds": 2,
+            "max_rounds": 3,
             "verdict": None,
             "audited_sha256": None,
+            "patched_sha256": None,
+            "final_patch_notes": [],
             "rounds": [],
+            "round_extensions": [],
             "review_file": f"{PROPOSAL_DIR_NAME}/reviews/phase3_global_audit.md",
         },
         "assembled_file": None,
@@ -743,8 +821,18 @@ def cmd_record_round(args: argparse.Namespace) -> int:
     if rnd < 1 or rnd > max_rounds:
         print(f"[ERROR] Round {rnd} out of allowed bounds [1, {max_rounds}] for '{target}'.", file=sys.stderr)
         return 1
-    if target == "global_audit" and rnd == 2 and int(bucket.get("rounds_used", 0)) < 1:
-        print("[ERROR] Phase 3 global_audit Round 1 must be recorded before Round 2 targeted re-audit.", file=sys.stderr)
+    if target == "global_audit" and rnd > 1 and int(bucket.get("rounds_used", 0)) < rnd - 1:
+        print(
+            f"[ERROR] Phase 3 global_audit Round {rnd - 1} must be recorded before Round {rnd} targeted re-audit.",
+            file=sys.stderr,
+        )
+        return 1
+    if target == "global_audit" and verdict == "PASS_WITH_PATCHES" and rnd < 2:
+        print(
+            "[ERROR] 'PASS_WITH_PATCHES' is reserved for Round 2/3 targeted re-audit closing; "
+            "use 'PASS_WITH_FIXES' in Round 1 so Round 2 verifies edits.",
+            file=sys.stderr,
+        )
         return 1
 
     independence = _classify_review_independence(st.get("orchestrator"), args.peer or "")
@@ -825,9 +913,13 @@ def cmd_record_round(args: argparse.Namespace) -> int:
         bucket["status"] = "in_review"
     if target == "global_audit":
         bucket["audited_sha256"] = audited_sha
+        bucket["patched_sha256"] = None
+        bucket["final_patch_notes"] = []
         st["user_sync_sha256"] = None
         if verdict == "PASS":
             bucket["status"] = "provisional" if independence == "same-family" else "accepted"
+        elif verdict == "PASS_WITH_PATCHES":
+            bucket["status"] = "provisional" if independence == "same-family" else "awaiting_final_patches"
         elif verdict == "PASS_WITH_FIXES":
             bucket["status"] = "needs_fix"
         elif verdict in ("BLOCK", "REVIEW_UNAVAILABLE"):
@@ -858,6 +950,59 @@ def cmd_record_round(args: argparse.Namespace) -> int:
         fh.write(header + block)
 
     print(f"RECORDED: {target} round {rnd}/{max_rounds} verdict={verdict}")
+    return 0
+
+
+def cmd_extend_rounds(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    st = load_state(root)
+    target = args.target
+    reason = str(args.reason or "").strip()
+    if not reason:
+        print("[ERROR] --reason must be a non-empty explanation of user authorization.", file=sys.stderr)
+        return 1
+
+    if target == "feasibility":
+        bucket = st["feasibility"]
+    elif target == "global_audit":
+        bucket = st["global_audit"]
+    elif target in st["sections"]:
+        bucket = st["sections"][target]
+    else:
+        print(f"[ERROR] Unknown target '{target}'. Use 'feasibility', 'global_audit', or S01..S04.", file=sys.stderr)
+        return 1
+
+    old_max = int(bucket.get("max_rounds", 2))
+    new_max = int(args.to)
+    if new_max <= old_max:
+        print(
+            f"[ERROR] --to ({new_max}) must be strictly greater than current max_rounds ({old_max}) for '{target}'.",
+            file=sys.stderr,
+        )
+        return 1
+    if new_max > 6:
+        print(f"[ERROR] --to ({new_max}) exceeds safety upper bound (6) for '{target}'.", file=sys.stderr)
+        return 1
+
+    ext_at = _utc_now()
+    bucket["max_rounds"] = new_max
+    exts = list(bucket.get("round_extensions") or [])
+    exts.append({"from": old_max, "to": new_max, "reason": reason, "extended_at": ext_at})
+    bucket["round_extensions"] = exts
+    save_state(root, st)
+
+    review_path = root / bucket["review_file"]
+    review_path.parent.mkdir(parents=True, exist_ok=True)
+    header = f"# 跨模型辩论摘要：{target}\n\n" if not review_path.exists() else ""
+    with review_path.open("a", encoding="utf-8") as fh:
+        fh.write(
+            header
+            + f"## Round Cap Extended（{ext_at}）\n"
+            + f"- **轮次上限变更**：`{old_max}` → `{new_max}`\n"
+            + f"- **人工授权理由**：{reason}\n\n"
+        )
+
+    print(f"EXTENDED: {target} max_rounds {old_max} -> {new_max} (reason='{reason}')")
     return 0
 
 
@@ -924,8 +1069,25 @@ def cmd_freeze_section(args: argparse.Namespace) -> int:
         )
         return 1
 
+    last_round_verdict = ""
+    if sec.get("rounds"):
+        last_round_verdict = str(sec["rounds"][-1].get("verdict") or "").upper()
+
+    requested_verdict = args.verdict.upper()
+    unverified_patches: list[str] = [p.strip() for p in (getattr(args, "unverified_patch", None) or []) if p.strip()]
+    if last_round_verdict == "DISPUTED" and requested_verdict not in ("DISPUTED", "DISPUTED_PATCHED"):
+        final_verdict = "DISPUTED_PATCHED"
+        print(
+            f"[INFO] Section {sid} last debate round was DISPUTED; recording frozen verdict as "
+            "DISPUTED_PATCHED (cannot disguise unverified post-R2 patches as CONSENSUS/ACCEPTED).",
+            file=sys.stderr,
+        )
+    else:
+        final_verdict = requested_verdict
+
     sec["status"] = "frozen"
-    sec["verdict"] = args.verdict.upper()
+    sec["verdict"] = final_verdict
+    sec["unverified_patches"] = unverified_patches
     sec["frozen_at"] = _utc_now()
 
     all_frozen = all(st["sections"][k]["status"] == "frozen" for k in SECTION_MAP)
@@ -933,14 +1095,19 @@ def cmd_freeze_section(args: argparse.Namespace) -> int:
         st["phase"] = "phase3_global_audit"
     save_state(root, st)
 
-    if args.anchor:
+    if args.anchor or final_verdict in ("DISPUTED", "DISPUTED_PATCHED") or unverified_patches:
         contract_path = root / PROPOSAL_DIR_NAME / "02_global_contract.md"
         with contract_path.open("a", encoding="utf-8") as fh:
-            fh.write(f"\n### {sid}（冻结于 {sec['frozen_at']}）\n")
+            fh.write(f"\n### {sid}（冻结于 {sec['frozen_at']}｜verdict=`{final_verdict}`）\n")
             for a in args.anchor:
                 fh.write(f"- {a}\n")
+            if unverified_patches:
+                for p in unverified_patches:
+                    fh.write(f"- **[未复核 R2 后补丁 — Phase 3 C1 优先首查]**：{p}\n")
+            elif final_verdict in ("DISPUTED", "DISPUTED_PATCHED"):
+                fh.write("- **[未复核 R2 后补丁 — Phase 3 C1 优先首查]**：本节 Round 2 为 `DISPUTED` 后主控修订冻结，Phase 3 终审须优先核查本节最终改动。\n")
 
-    print(f"SECTION_FROZEN: {sid} (rounds={sec['rounds_used']}/{sec['max_rounds']}, all_frozen={all_frozen})")
+    print(f"SECTION_FROZEN: {sid} (rounds={sec['rounds_used']}/{sec['max_rounds']}, verdict={final_verdict}, all_frozen={all_frozen})")
     return 0
 
 
@@ -985,12 +1152,35 @@ def cmd_assemble(args: argparse.Namespace) -> int:
         "---\n\n"
     )
     user_approved_sync = bool(getattr(args, "user_approved_sync", False))
-    if user_approved_sync:
-        ga = st.get("global_audit") or {}
-        if str(ga.get("verdict") or "").upper() != "PASS" or ga.get("status") not in ("accepted", "stale"):
+    finalize_patches = bool(getattr(args, "finalize_patches", False))
+    patch_notes: list[str] = list(getattr(args, "patch_note", None) or [])
+    if user_approved_sync and finalize_patches:
+        print("[ERROR] Cannot combine --user-approved-sync and --finalize-patches in the same assemble call.", file=sys.stderr)
+        return 1
+
+    ga = st.get("global_audit") or {}
+    ga_verdict = str(ga.get("verdict") or "").upper()
+    if finalize_patches:
+        if ga_verdict != "PASS_WITH_PATCHES" or ga.get("status") == "provisional":
             print(
-                "[ERROR] --user-approved-sync is only allowed after Phase 3 global_audit has reached PASS/accepted; "
-                "it cannot bypass BLOCK, PASS_WITH_FIXES, or un-audited drafts.",
+                "[ERROR] --finalize-patches is only allowed after a cross-family Phase 3 Round 2/3 "
+                "verdict of PASS_WITH_PATCHES; it cannot bypass BLOCK, PASS_WITH_FIXES, or provisional reviews.",
+                file=sys.stderr,
+            )
+            return 1
+    if user_approved_sync:
+        prior_accepted = (
+            (ga_verdict == "PASS" and ga.get("status") in ("accepted", "stale"))
+            or (
+                ga_verdict == "PASS_WITH_PATCHES"
+                and bool(ga.get("patched_sha256"))
+                and ga.get("status") in ("accepted_with_patches", "stale")
+            )
+        )
+        if not prior_accepted:
+            print(
+                "[ERROR] --user-approved-sync is only allowed after Phase 3 global_audit has reached "
+                "accepted or accepted_with_patches; it cannot bypass BLOCK, PASS_WITH_FIXES, or un-audited drafts.",
                 file=sys.stderr,
             )
             return 1
@@ -1000,15 +1190,34 @@ def cmd_assemble(args: argparse.Namespace) -> int:
 
     st["assembled_file"] = out_path.relative_to(root).as_posix()
     st["assembled_sha256"] = new_sha
-    ga = st.get("global_audit") or {}
-    if user_approved_sync:
+    if finalize_patches:
+        ga["patched_sha256"] = new_sha
+        ga["status"] = "accepted_with_patches"
+        if patch_notes:
+            ga["final_patch_notes"] = patch_notes
+        st["user_sync_sha256"] = None
+        review_path = root / ga.get("review_file", f"{PROPOSAL_DIR_NAME}/reviews/phase3_global_audit.md")
+        review_path.parent.mkdir(parents=True, exist_ok=True)
+        note_lines = "".join(f"  - {n}\n" for n in patch_notes) if patch_notes else "  - （按审稿人终局微修意见完成同步修订）\n"
+        with review_path.open("a", encoding="utf-8") as fh:
+            fh.write(
+                f"## Final Patches Applied（{_utc_now()}）\n"
+                f"- **收口状态**：`accepted_with_patches`\n"
+                f"- **定稿文件哈希**：`{new_sha}`\n"
+                f"- **终局微修清单（须同步呈报《研究设计总览.md》供人工检阅）**：\n"
+                f"{note_lines}\n"
+            )
+    elif user_approved_sync:
         st["user_sync_sha256"] = new_sha
     else:
         st["user_sync_sha256"] = None
-        if ga.get("audited_sha256") and ga.get("audited_sha256") != new_sha and ga.get("status") == "accepted":
+        if ga.get("status") == "accepted" and ga.get("audited_sha256") and ga.get("audited_sha256") != new_sha:
+            ga["status"] = "stale"
+        elif ga.get("status") == "accepted_with_patches" and ga.get("patched_sha256") and ga.get("patched_sha256") != new_sha:
             ga["status"] = "stale"
     save_state(root, st)
-    print(f"ASSEMBLED: {st['assembled_file']} ({len(parts)}/{len(SECTIONS)} sections, sha256={new_sha[:19]}...)")
+    suffix = " [finalized_patches]" if finalize_patches else (" [user_synced]" if user_approved_sync else "")
+    print(f"ASSEMBLED: {st['assembled_file']} ({len(parts)}/{len(SECTIONS)} sections, sha256={new_sha[:19]}...){suffix}")
     return 0
 
 
@@ -1031,9 +1240,69 @@ def _check_markdown_fences(text: str, rel: str) -> list[str]:
     return errs
 
 
-def check_workspace(root: Path, strict: bool = False) -> tuple[list[str], list[str]]:
+def _audit_cross_section_links(root: Path, st: dict[str, Any]) -> list[str]:
+    """Lightweight deterministic static audit for cross-section JSON ledger & gate-predicate links."""
+    advisories: list[str] = []
+
+    # 1. Compare explicit experiment artifact/result *.json lists between S03 and S04
+    sec_map = st.get("sections") or {}
+    s03_rel = (sec_map.get("S03") or {}).get("file")
+    s04_rel = (sec_map.get("S04") or {}).get("file")
+    if s03_rel and s04_rel:
+        s03_p, s04_p = root / s03_rel, root / s04_rel
+        if s03_p.is_file() and s04_p.is_file():
+            json_pat = re.compile(r"(?:results|artifacts)/[A-Za-z0-9_./-]+\.json\b")
+            s03_jsons = {
+                m.group(0)
+                for m in json_pat.finditer(s03_p.read_text(encoding="utf-8"))
+                if Path(m.group(0)).name not in INFRA_JSON_BASENAMES
+            }
+            s04_jsons = {
+                m.group(0)
+                for m in json_pat.finditer(s04_p.read_text(encoding="utf-8"))
+                if Path(m.group(0)).name not in INFRA_JSON_BASENAMES
+            }
+            if s03_jsons and s04_jsons:
+                only_s03 = sorted(s03_jsons - s04_jsons)
+                only_s04 = sorted(s04_jsons - s03_jsons)
+                if only_s03:
+                    advisories.append(
+                        f"Cross-section JSON drift: present in S03 but missing in S04: {', '.join(only_s03)}"
+                    )
+                if only_s04:
+                    advisories.append(
+                        f"Cross-section JSON drift: present in S04 but missing in S03: {', '.join(only_s04)}"
+                    )
+
+    # 2. Detect single-occurrence gate/predicate identifiers in assembled research_design.md
+    assembled_rel = st.get("assembled_file")
+    if assembled_rel and (root / assembled_rel).is_file():
+        dtxt = (root / assembled_rel).read_text(encoding="utf-8")
+        # Gate predicates in backticks like `L1_Scale_Gate`, `VALID_MECH`, `REP_F5A`
+        pred_pat = re.compile(r"`([A-Z][A-Z0-9]*_[A-Z0-9_]+|[A-Z]\d+_[A-Za-z0-9_]*Gate)`")
+        found_preds = {m.group(1) for m in pred_pat.finditer(dtxt) if m.group(1) not in ADVISORY_IGNORE_PREDICATES}
+        orphan_preds: list[str] = []
+        for pred in sorted(found_preds):
+            occ = len(re.findall(rf"\b{re.escape(pred)}\b", dtxt))
+            if occ == 1:
+                orphan_preds.append(pred)
+        if orphan_preds:
+            advisories.append(
+                f"{assembled_rel}: single-occurrence gate/predicate identifier(s) (verify defined & cross-referenced): "
+                + ", ".join(orphan_preds)
+            )
+
+    return advisories
+
+
+def check_workspace(
+    root: Path,
+    strict: bool = False,
+    audit_links: bool = False,
+) -> tuple[list[str], list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
+    advisories: list[str] = []
 
     # 1. Kit integrity checks (when kit files are present in workspace)
     required_kit_files = [
@@ -1107,7 +1376,7 @@ def check_workspace(root: Path, strict: bool = False) -> tuple[list[str], list[s
             st = json.loads(sp.read_text(encoding="utf-8"))
         except Exception as exc:
             errors.append(f"Invalid JSON in proposal/workflow_state.json: {exc}")
-            return errors, warnings
+            return errors, warnings, advisories
 
         feas = st.get("feasibility", {})
         if int(feas.get("rounds_used", 0)) > int(feas.get("max_rounds", 3)):
@@ -1189,16 +1458,28 @@ def check_workspace(root: Path, strict: bool = False) -> tuple[list[str], list[s
                         f"{ov_rel}: {ov_lines} lines exceeds recommended max {HUMAN_OVERVIEW_MAX_LINES} lines"
                     )
 
+        link_advisories = _audit_cross_section_links(root, st)
+        if audit_links:
+            warnings.extend(link_advisories)
+        else:
+            advisories.extend(link_advisories)
+
     if strict and warnings:
         errors.extend(warnings)
         warnings = []
 
-    return errors, warnings
+    return errors, warnings, advisories
 
 
 def cmd_check(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
-    errors, warnings = check_workspace(root, strict=args.strict)
+    errors, warnings, advisories = check_workspace(
+        root,
+        strict=args.strict,
+        audit_links=bool(getattr(args, "audit_links", False)),
+    )
+    for a in advisories:
+        print(f"[ADVISORY] {a}")
     for w in warnings:
         print(f"[WARN] {w}")
     for e in errors:
@@ -1206,7 +1487,8 @@ def cmd_check(args: argparse.Namespace) -> int:
     if errors:
         print(f"PROPOSAL_CHECK_FAILED: {len(errors)} error(s), {len(warnings)} warning(s)", file=sys.stderr)
         return 1
-    print(f"PROPOSAL_CHECK_PASSED: 0 errors, {len(warnings)} warning(s)")
+    extra = f", {len(advisories)} advisory(s)" if advisories else ""
+    print(f"PROPOSAL_CHECK_PASSED: 0 errors, {len(warnings)} warning(s){extra}")
     return 0
 
 
@@ -1217,7 +1499,7 @@ def cmd_export_handoff(args: argparse.Namespace) -> int:
     assembled_path = root / assembled_rel
 
     eff_ga_status, ga_errors, ga_warnings = _evaluate_global_audit(root, st)
-    if eff_ga_status not in ("accepted", "user_synced") and not getattr(args, "allow_unaccepted", False):
+    if eff_ga_status not in ("accepted", "accepted_with_patches", "user_synced") and not getattr(args, "allow_unaccepted", False):
         print(
             f"[ERROR] Refusing to export handoff: Phase 3 global_audit status is '{eff_ga_status}' "
             f"(verdict={st.get('global_audit', {}).get('verdict')}).",
@@ -1252,6 +1534,7 @@ def cmd_export_handoff(args: argparse.Namespace) -> int:
         "peer_reviewer_used": st.get("selected_peer"),
         "global_audit_verdict": st["global_audit"].get("verdict"),
         "global_audit_status": eff_ga_status,
+        "global_audit_final_patch_notes": st["global_audit"].get("final_patch_notes") or [],
         "detected_rqs": rqs,
         "detected_stages": exps,
         "experiment_tracking": {
@@ -1383,17 +1666,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--root", default=".", help="Project root directory")
     p_status.set_defaults(func=cmd_status)
 
-    p_rec = sub.add_parser("record-round", help="Record one cross-model debate round (Phase 1 <=3, Phase 2 <=2, Phase 3 <=2).")
+    p_rec = sub.add_parser("record-round", help="Record one cross-model debate round (Phase 1 <=3, Phase 2 <=2, Phase 3 <=3).")
     p_rec.add_argument("--root", default=".", help="Project root directory")
     p_rec.add_argument("--target", required=True, help="feasibility | global_audit | S01..S04")
-    p_rec.add_argument("--round", type=int, required=True, help="Round number (1..3 for feasibility, 1..2 for sections/global_audit)")
-    p_rec.add_argument("--verdict", required=True, help="ACCEPT|REVISE|REJECT|CONSENSUS|DISPUTED|PASS|PASS_WITH_FIXES|BLOCK|REVIEW_UNAVAILABLE")
+    p_rec.add_argument("--round", type=int, required=True, help="Round number (1..3 for feasibility/global_audit, 1..2 for sections)")
+    p_rec.add_argument("--verdict", required=True, help="ACCEPT|REVISE|REJECT|CONSENSUS|DISPUTED|DISPUTED_PATCHED|PASS|PASS_WITH_PATCHES|PASS_WITH_FIXES|BLOCK|REVIEW_UNAVAILABLE")
     p_rec.add_argument("--peer", default="", help="Peer model identifier")
     p_rec.add_argument("--summary", required=True, help="Compact summary of debate round")
     p_rec.add_argument("--prompt-file", default="", help="Optional path to verbatim reviewer prompt to archive in traces/")
     p_rec.add_argument("--response-file", default="", help="Optional path to verbatim raw reviewer response to archive in traces/")
     p_rec.add_argument("--thread-id", default="", help="Optional durable reviewer thread id for audit trace")
     p_rec.set_defaults(func=cmd_record_round)
+
+    p_ext = sub.add_parser("extend-rounds", help="Extend max_rounds for a target with logged user authorization reason.")
+    p_ext.add_argument("--root", default=".", help="Project root directory")
+    p_ext.add_argument("--target", required=True, help="feasibility | global_audit | S01..S04")
+    p_ext.add_argument("--to", type=int, required=True, help="New max_rounds cap (must exceed current cap, <= 6)")
+    p_ext.add_argument("--reason", required=True, help="Explicit user authorization reason recorded in audit log")
+    p_ext.set_defaults(func=cmd_extend_rounds)
 
     p_conf = sub.add_parser("confirm-feasibility", help="Record Phase 1 verdict and Hard Gate 1 user confirmation.")
     p_conf.add_argument("--root", default=".", help="Project root directory")
@@ -1406,8 +1696,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_frz = sub.add_parser("freeze-section", help="Freeze a finalized Phase 2 section and append contract anchors.")
     p_frz.add_argument("--root", default=".", help="Project root directory")
     p_frz.add_argument("--section", required=True, help="S01..S04")
-    p_frz.add_argument("--verdict", default="CONSENSUS", help="Final section verdict (CONSENSUS/DISPUTED/ACCEPTED)")
+    p_frz.add_argument("--verdict", default="CONSENSUS", help="Final section verdict (CONSENSUS/DISPUTED/DISPUTED_PATCHED/ACCEPTED)")
     p_frz.add_argument("--anchor", action="append", default=[], help="Anchor line to append to 02_global_contract.md")
+    p_frz.add_argument(
+        "--unverified-patch",
+        action="append",
+        default=[],
+        help="Concise summary of a post-R2 patch applied after DISPUTED (surfaced to Phase 3 C1 via 02_global_contract.md)",
+    )
     p_frz.add_argument("--allow-zero-rounds", action="store_true", help="Bypass >=1 debate round requirement")
     p_frz.set_defaults(func=cmd_freeze_section)
 
@@ -1417,15 +1713,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--version", default="v1.0", help="Document version tag")
     p_asm.add_argument("--allow-partial", action="store_true", help="Allow assembling unfrozen/partial sections")
     p_asm.add_argument(
+        "--finalize-patches",
+        action="store_true",
+        help="Finalize research_design.md after cross-family Phase 3 Round 2/3 PASS_WITH_PATCHES verdict",
+    )
+    p_asm.add_argument(
+        "--patch-note",
+        action="append",
+        default=[],
+        help="Concise note describing each final local patch applied under --finalize-patches (repeatable)",
+    )
+    p_asm.add_argument(
         "--user-approved-sync",
         action="store_true",
-        help="Record user-authorized Hard Gate 2 scope/budget sync on top of an already-accepted PASS global_audit",
+        help="Record user-authorized Hard Gate 2 scope/budget sync on top of an already-accepted global_audit",
     )
     p_asm.set_defaults(func=cmd_assemble)
 
     p_chk = sub.add_parser("check", help="Run deterministic consistency and hygiene checks.")
     p_chk.add_argument("--root", default=".", help="Project root directory")
     p_chk.add_argument("--strict", action="store_true", help="Treat warnings as errors")
+    p_chk.add_argument(
+        "--audit-links",
+        action="store_true",
+        help="Promote cross-section JSON ledger & single-occurrence gate-predicate advisories into warnings",
+    )
     p_chk.set_defaults(func=cmd_check)
 
     p_exp = sub.add_parser("export-handoff", help="Export handoff_to_t3.json, GLOSSARY_seed.md, and experiment progress docs.")

@@ -21,8 +21,9 @@ peer_selection:
 debate_policy:
   max_rounds_feasibility: 3
   max_rounds_per_section: 2
-  global_audit_max_rounds: 2
-  global_audit_round2_only_on_non_pass: true
+  global_audit_max_rounds: 3
+  global_audit_reaudit_only_on_non_pass: true
+  global_audit_allow_pass_with_patches: true
   early_stop_on_consensus: true
   reviewer_role: review
   reviewer_read_only: true
