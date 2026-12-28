@@ -218,16 +218,13 @@ class TestEndToEndLifecycle(unittest.TestCase):
                 0,
             )
 
-            # 5. Section-by-section write, debate, freeze
+            # 5. Section-by-section write, debate (max 2 rounds), freeze (4 sections S01..S04)
+            self.assertEqual(len(pt.SECTIONS), 4)
             sample_bodies = {
-                "S01": "## 1. 核心叙事与研究问题\n\n本研究回答 RQ1 与 RQ2。\n",
-                "S02": "## 2. 方法论与受控变量\n\n采用三阶段对照协议。\n",
-                "S03": "## 3. 数据集、模型与指标\n\n采用 dev/eval/external 隔离。\n",
-                "S04": "## 4. 分阶段实验路线\n\n包含 Step 0 校准、Step 0.5 摸底探针与 Exp 1 (验证 RQ1/RQ2)。\n",
-                "S05": "## 5. 机理归因与声明边界\n\n开展隐状态分析与声明边界约束。\n",
-                "S06": "## 6. 排期、算力与工程契约\n\nP0-P3 排期，支持断点续跑。\n",
-                "S07": "## 7. 论文结构与术语表草案\n\n### 术语表草案\n- Metric A: primary accuracy.\n",
-                "S08": "## 8. 效度威胁与 T3 交接\n\nL0 通用原语、L1 边界模块、L2 原子切片预拆解。\n",
+                "S01": "## 1. 研究问题、核心协议与声明边界\n\n本研究回答 RQ1 与 RQ2，采用三阶段对照协议与严格声明边界。\n",
+                "S02": "## 2. 基准、模型、指标与唯一符号表\n\n采用 dev/eval/external 隔离。\n\n### 术语与符号表\n- Metric A: primary accuracy.\n",
+                "S03": "## 3. 分阶段实验路线与量化门禁\n\n包含 Step 0 校准、Step 0.5 摸底探针与 Exp 1 (验证 RQ1/RQ2)。\n",
+                "S04": "## 4. 预算、工程防污染与下游 T3 交接契约\n\nP0-P3 排期，支持断点续跑；L0 通用原语、L1 边界模块、L2 原子切片预拆解。\n",
             }
             for sid, fname, _ in pt.SECTIONS:
                 (root / "proposal" / "sections" / fname).write_text(sample_bodies[sid], encoding="utf-8")
@@ -251,12 +248,31 @@ class TestEndToEndLifecycle(unittest.TestCase):
                     ),
                     0,
                 )
+                # Phase 2 section round 3 must be rejected (max_rounds == 2)
+                self.assertNotEqual(
+                    pt.main(
+                        [
+                            "record-round",
+                            "--root",
+                            str(root),
+                            "--target",
+                            sid,
+                            "--round",
+                            "3",
+                            "--verdict",
+                            "CONSENSUS",
+                            "--summary",
+                            "overflow",
+                        ]
+                    ),
+                    0,
+                )
                 self.assertEqual(
                     pt.main(["freeze-section", "--root", str(root), "--section", sid, "--anchor", f"{sid} frozen"]),
                     0,
                 )
 
-            # 6. Assemble + Global audit + Strict Check + Export Handoff
+            # 6. Assemble + Global audit + Human Overview Check + Export Handoff
             self.assertEqual(pt.main(["assemble", "--root", str(root)]), 0)
             self.assertEqual(
                 pt.main(
@@ -278,13 +294,31 @@ class TestEndToEndLifecycle(unittest.TestCase):
                 ),
                 0,
             )
+            # Strict check must fail before 研究设计总览.md is created
+            self.assertNotEqual(pt.main(["check", "--root", str(root), "--strict"]), 0)
+
+            # Over-300-line human overview must trigger strict failure
+            (root / pt.HUMAN_OVERVIEW_FILENAME).write_text(
+                "# 研究设计总览\n" + "\n".join(f"- item {i}" for i in range(305)) + "\n",
+                encoding="utf-8",
+            )
+            self.assertNotEqual(pt.main(["check", "--root", str(root), "--strict"]), 0)
+
+            # Valid <=300-line human overview must pass strict check
+            (root / pt.HUMAN_OVERVIEW_FILENAME).write_text(
+                "# Demo Study：研究设计总览\n\n## 一、研究方向\n验证 RQ1 与 RQ2。\n\n## 二、人工决策点\n确认预算与范围。\n",
+                encoding="utf-8",
+            )
             self.assertEqual(pt.main(["check", "--root", str(root), "--strict"]), 0)
-            self.assertEqual(pt.main(["export-handoff", "--root", str(root)]), 0)
+            self.assertEqual(pt.main(["export-handoff", "--root", str(root), "--force"]), 0)
 
             handoff = json.loads((root / "proposal" / "handoff_to_t3.json").read_text(encoding="utf-8"))
             self.assertEqual(handoff["detected_rqs"], ["RQ1", "RQ2"])
+            self.assertEqual(handoff["human_overview_document"], pt.HUMAN_OVERVIEW_FILENAME)
             self.assertIn("Step 0", handoff["detected_stages"])
-            self.assertTrue((root / "proposal" / "GLOSSARY_seed.md").is_file())
+            glossary_txt = (root / "proposal" / "GLOSSARY_seed.md").read_text(encoding="utf-8")
+            self.assertIn("Extracted Draft from S02", glossary_txt)
+            self.assertIn("Metric A", glossary_txt)
 
 
 if __name__ == "__main__":

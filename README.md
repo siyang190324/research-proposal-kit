@@ -4,15 +4,15 @@
 
 本仓库与以下两个既有工作流仓库共同组成端到端科研闭环：
 
-1. **阶段一 · 选题调研与方案生成**：`research-proposal-kit`（本仓库）—— 约束澄清 → 证据化文献调研与可行性评估（跨模型 ≤3 轮辩论）→ 人类确认 → 逐节独立细化研究设计（每节跨模型 ≤3 轮协商）→ 全局一致性终审 → 导出最终 `research_design.md` 及下游交接清单。
+1. **阶段一 · 选题调研与方案生成**：`research-proposal-kit`（本仓库）—— 约束澄清 → 证据化文献调研与可行性评估（≤3 轮跨模型辩论）→ 人工确认路线 → **4 节精简架构**逐节独立细化（每节 ≤2 轮跨模型协商）→ 1 轮全局终审 → 导出面向 Agent 执行的 `research_design.md` + 面向人工检阅决策的 `研究设计总览.md`（支持用户双向同步修订）。
 2. **阶段二 · 实验协作与远程运维**：[`t3-agent-workflow-template`](https://github.com/siyang190324/t3-agent-workflow-template) —— 读取 `research_design.md` 与 `proposal/handoff_to_t3.json`，按 L0/L1/L2 风险分层委派编码、Pre-Flight 标定、零 LLM 守护监控远程 GPU 实验并沉淀单一统计账本。
-3. **阶段三 · 论文撰写、绘图与投稿**：[`paper-writing-kit`](https://github.com/siyang190324/paper-writing-kit) —— 复用 `proposal/GLOSSARY_seed.md` 与实验阶段统计账本，按三角色分工完成 LaTeX 撰写、统一配色矢量图、元素级 PPT 原理图重绘与编译验收。
+3. **阶段三 · 论文撰写、绘图与投稿**：[`paper-writing-kit`](https://github.com/siyang190324/paper-writing-kit) —— 复用 `proposal/GLOSSARY_seed.md`、`proposal/reviews/` 辩论沉淀与实验阶段统计账本，按三角色分工完成 LaTeX 撰写、统一配色矢量图、元素级 PPT 原理图重绘与编译验收。
 
 ```mermaid
 flowchart LR
-    P0["阶段一: research-proposal-kit<br/>方向调研 -> 可行性辩论 -> 逐节方案协商 -> 全局终审"]
-    H1["交接产物:<br/>research_design.md<br/>proposal/handoff_to_t3.json<br/>proposal/GLOSSARY_seed.md"]
-    P1["阶段二: t3-agent-workflow-template<br/>Step 0/0.5 -> L0/L1/L2 编码 -> 远程 GPU 守护 -> 统计账本"]
+    P0["阶段一: research-proposal-kit<br/>文献与可行性(<=3轮) -> 4节精简协商(每节<=2轮) -> 全局终审(1轮)"]
+    H1["交接产物:<br/>research_design.md (Agent执行)<br/>研究设计总览.md (人工检阅/双向同步)<br/>handoff_to_t3.json & GLOSSARY_seed.md"]
+    P1["阶段二: t3-agent-workflow-template<br/>Step 0/0.5 -> L0/L1/L2 编码 -> 零LLM守护 -> 统计账本"]
     H2["交接产物:<br/>analysis/ 权威统计账本<br/>v1.x 修订版 research_design.md"]
     P2["阶段三: paper-writing-kit<br/>GLOSSARY.md + 矢量图表 + PPT 原理图 + LaTeX 撰稿"]
 
@@ -34,10 +34,11 @@ flowchart LR
     ├── templates/
     │   ├── 00_intake.md                       # Phase 0 约束与定位澄清模板
     │   ├── 01_feasibility_report.md           # Phase 1 文献核验账本与可行性报告模板
-    │   ├── 02_section_blueprint.md            # Phase 2 通用 7+1 章节规格与研究类型适配器
-    │   ├── 03_debate_prompts.md               # ≤3 轮跨模型红蓝对抗辩论与只读审稿模板
-    │   ├── 04_handoff_to_t3.md                # Phase 3 面向 t3 实验工作流的交接区模板
-    │   └── 05_glossary_seed.md                # Phase 3 面向 paper-writing-kit 的术语表种子模板
+    │   ├── 02_section_blueprint.md            # Phase 2 精简 4 节 Agent 执行规格与研究类型适配器
+    │   ├── 03_debate_prompts.md               # 跨模型红蓝对抗辩论与只读审稿模板（<=3 / <=2 / 1 轮）
+    │   ├── 04_handoff_to_t3.md                # Phase 2 S04 面向 t3 实验工作流的交接区模板
+    │   ├── 05_glossary_seed.md                # Phase 3 面向 paper-writing-kit 的术语表种子模板
+    │   └── 06_human_overview.md               # Phase 3 面向人工阅读检阅的《研究设计总览.md》模板
     └── scripts/
         ├── proposal_tools.py                  # 纯标准库 CLI：初始化/对手解析/状态机/合并/校验/交接导出
         └── test_proposal_tools.py             # 离线单元测试套件
@@ -45,10 +46,12 @@ flowchart LR
 
 ## 核心设计特点
 
-- **强制分阶段与逐节独立协商**：严禁一步生成整份方案。Phase 1 先做文献核验与可行性判定（`GO` / `CONDITIONAL_GO` / `NO_GO`）并由用户拍板；Phase 2 按 `S01 → S07 (→ S08)` 逐节独立起草，每节分别与对手模型开展 ≤3 轮结构化红蓝对抗辩论，达成 `CONSENSUS` 可提前收敛。
-- **跨模型对手确定性解析**：通过 `proposal-models.yaml`（可按本机需要建立不入库的 `proposal-models.local.yaml`）或 T3 Code `orchestrator_capabilities` 自动挑选**模型列表中首个与当前主控模型不同且可用的强推理模型**（默认优先跨 Provider / 跨模型家族，避免误选禁用项或同族弱模型）；对手模型严格只读，不修改项目文件。
-- **共享锚点账本防跨节漂移**：每定稿一节即同步更新 `proposal/02_global_contract.md`（RQ 编号、数据集、模型、核心符号与指标口径），并在全部分节完成后执行 1 轮跨节全局一致性终审。
-- **断点续跑与上下文保护**：每节落盘独立文件 + 状态机 `proposal/workflow_state.json`，支持随时新开线程或 `/compact` 零损耗接续。
+- **人机双文档解耦 + 双向同步修订**：
+  - `research_design.md` 专为下游实验 Agent 对照执行而精简（**4 节单一事实源**，剥离论文排版草图、效度威胁长文与审稿 Q&A，零跨节重复）；
+  - `研究设计总览.md`（≤ 300 行）专为人工快速阅读、把握全局实验安排与拍板核心决策生成；用户提出修改意见后，主控自动双向同步更新两份文档与交接文件。
+- **高效低冗余协商节奏（最高 12 轮）**：Phase 1 可行性辩论 ≤ 3 轮（严把方向关）→ 人类确认 → Phase 2 仅 **4 节（`S01`–`S04`）× 每节 ≤ 2 轮**（聚焦 `P0/P1` 实质硬伤，不为 `P2`/文案拖轮次）→ Phase 3 固定 1 轮全局一致性终审。
+- **跨模型对手确定性解析**：通过 `proposal-models.yaml`（可按本机需要建立不入库的 `proposal-models.local.yaml`）或 T3 Code `orchestrator_capabilities` 自动挑选**模型列表中首个与当前主控模型不同且可用的强推理模型**；对手模型严格只读，不修改项目文件。
+- **共享锚点账本防跨节漂移**：每定稿一节即同步更新 `proposal/02_global_contract.md`，并在全部分节完成后执行 1 轮跨节全局终审与确定性 `check --strict`。
 - **与既有工作流零冲突衔接**：所有模板和脚本放在 `.proposal-kit/` 而非 `.agents/`，后续接入 `t3-agent-workflow-template` 并运行 `check_workflow_consistency.py --strict-crlf` 时 **0 报错、0 告警**；自动生成 `handoff_to_t3.json` 与 `GLOSSARY_seed.md`。
 
 ## 快速开始
@@ -93,13 +96,13 @@ python3 .proposal-kit/scripts/proposal_tools.py init --title "你的研究暂定
 
 在 T3 Code 打开项目目录后，直接向主控模型提出你的大致研究方向，例如：
 
-> 请严格按 `PROPOSAL_WORKFLOW.md` 执行论文方案生成工作流。我的大致研究方向是：<描述方向>，目标投稿 <会议/期刊，可选>，现有算力 <如 1×RTX 5090 32GB，可选>。
+> 请严格按 `PROPOSAL_WORKFLOW.md` 执行论文方案生成工作流。我的大致研究方向是：<描述方向>，目标投稿 <会议/期刊，可选>，现有算力 <可选，未填则默认不设限>。
 
 主控模型将依次推进：
 1. **Phase 0**：核对必要约束（缺失则至多问 1 轮紧凑问题）并写入 `proposal/00_intake.md`；
-2. **Phase 1**：执行带来源核验的文献调研 → 解析首个不同模型 → 开展 ≤3 轮可行性红蓝辩论 → 产出 `proposal/01_feasibility_report.md` 汇报给你确认；
-3. **Phase 2**（你确认可做后）：逐节独立细化 `S01` 至 `S07/S08`，每节均与对手模型进行 ≤3 轮协商定稿并锁定锚点；
-4. **Phase 3**：合并生成 `research_design.md` → 1 轮跨节全局一致性终审 → 运行确定性校验并导出 `proposal/handoff_to_t3.json` 与 `proposal/GLOSSARY_seed.md`。
+2. **Phase 1**：执行带来源核验的文献调研 → 解析首个不同模型 → 开展 ≤ 3 轮可行性红蓝辩论 → 产出 `proposal/01_feasibility_report.md` 汇报给你确认；
+3. **Phase 2**（你确认可做后）：逐节独立细化 `S01`–`S04`，每节与对手模型进行 ≤ 2 轮协商定稿并锁定锚点；
+4. **Phase 3**：合并生成 Agent 执行版 `research_design.md` → 1 轮全局终审 → 导出交接文件 → 总结生成人读版 `研究设计总览.md`（≤ 300 行）并运行 `check --strict` 呈报给你审阅（如你提出修改要求，自动双向同步更新两份文档）。
 
 ### 3. 常用工具命令
 
@@ -110,14 +113,14 @@ python .proposal-kit/scripts/proposal_tools.py status
 # 按配置或 orchestrator_capabilities JSON 解析“首个与主控不同的模型”
 python .proposal-kit/scripts/proposal_tools.py resolve-peer --orchestrator-provider antigravity --orchestrator-model gemini-4-neon
 
-# 合并已定稿各节为根目录 research_design.md
+# 合并已定稿的 4 节为根目录 research_design.md
 python .proposal-kit/scripts/proposal_tools.py assemble
 
-# 执行确定性完整性与跨节一致性校验
-python .proposal-kit/scripts/proposal_tools.py check
+# 执行确定性完整性、跨节一致性与《研究设计总览.md》校验
+python .proposal-kit/scripts/proposal_tools.py check --strict
 
 # 导出下游 t3-agent-workflow-template 与 paper-writing-kit 交接产物
-python .proposal-kit/scripts/proposal_tools.py export-handoff
+python .proposal-kit/scripts/proposal_tools.py export-handoff --force
 
 # 打印接入下游实验工作流 / 论文写作工作流的一键命令指引
 python .proposal-kit/scripts/proposal_tools.py bootstrap-downstream --stage experiment

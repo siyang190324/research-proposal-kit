@@ -1,6 +1,6 @@
 # Paper Terminology Glossary (Seed from Stage 1 Proposal)
 
-> **来源**：由 `research-proposal-kit` 在方案定稿阶段（Phase 3）根据 `research_design.md` 的 S07 自动播种生成。  
+> **来源**：由 `research-proposal-kit` 在方案定稿阶段（Phase 3）根据 `research_design.md` 的 S02 唯一符号与术语表自动播种生成。  
 > **下游衔接**：进入 Stage 3 论文写作时，将本文件合并至论文仓库根目录的 [`paper-writing-kit/GLOSSARY.md`](https://github.com/siyang190324/paper-writing-kit/blob/main/GLOSSARY.md)，并随实验统计账本固化。
 > **核心原则**：正文、表格与图标签一律使用规范自然学术英文与统一数学符号，严禁裸露代码变量名或 `snake_case` 内部键。
 
@@ -24,7 +24,7 @@
 | `<Symbol 1>` | `<数学定义与含义>` | `<适用章节或下标约定>` |
 | `<Symbol 2>` | `<数学定义与含义>` | `<适用章节或下标约定>` |
 
-- **Statistical Units**: 全文显式区分并统一使用 `samples`（独立样本）、`pairs`（配对样本）、`passes`（前向推理次数）、`records`（评测记录），不得混用。
+- **Statistical Units**: 全文显式区分并统一使用独立聚类单位（如 `documents` / `pairs` / `articles` / `samples`）与计算调用单位（如 `passes` / `records`），不得混用。
 
 ---
 

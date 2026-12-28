@@ -18,18 +18,16 @@ from typing import Any
 
 KIT_DIR_NAME = ".proposal-kit"
 PROPOSAL_DIR_NAME = "proposal"
+HUMAN_OVERVIEW_FILENAME = "研究设计总览.md"
+HUMAN_OVERVIEW_MAX_LINES = 300
 T3_TEMPLATE_REPO = "https://github.com/siyang190324/t3-agent-workflow-template"
 PAPER_KIT_REPO = "https://github.com/siyang190324/paper-writing-kit"
 
 SECTIONS: list[tuple[str, str, str]] = [
-    ("S01", "S01_narrative_and_rqs.md", "1. 核心叙事、问题定位与研究问题"),
-    ("S02", "S02_methodology_and_variables.md", "2. 方法论、实验范式与受控变量设计"),
-    ("S03", "S03_benchmarks_models_metrics.md", "3. 数据集、模型选型、指标体系与统计口径"),
-    ("S04", "S04_phased_experiments.md", "4. 分阶段详细实验路线图与量化门禁"),
-    ("S05", "S05_mechanism_and_implications.md", "5. 深度机理归因、防御/工程启示与声明边界"),
-    ("S06", "S06_schedule_budget_engineering.md", "6. 执行排期、算力预算、防污染工程契约与回退预案"),
-    ("S07", "S07_paper_blueprint_and_glossary.md", "7. 预期论文结构、核心图表清单与术语表草案"),
-    ("S08", "S08_threats_and_t3_handoff.md", "8. 效度威胁、审稿人预判 Q&A 与下游 T3 工作流交接区"),
+    ("S01", "S01_problem_protocol_and_boundaries.md", "1. 研究问题、核心协议与声明边界"),
+    ("S02", "S02_benchmarks_models_metrics_glossary.md", "2. 基准、模型、指标与唯一符号表"),
+    ("S03", "S03_phased_experiments_and_gates.md", "3. 分阶段实验路线与量化门禁"),
+    ("S04", "S04_budget_engineering_and_t3_handoff.md", "4. 预算、工程防污染与下游 T3 交接契约"),
 ]
 SECTION_MAP = {sid: (fname, title) for sid, fname, title in SECTIONS}
 
@@ -457,14 +455,14 @@ def cmd_init(args: argparse.Namespace) -> int:
             "review_file": f"{PROPOSAL_DIR_NAME}/reviews/{sid}.md",
             "status": "pending",
             "rounds_used": 0,
-            "max_rounds": 3,
+            "max_rounds": 2,
             "verdict": None,
             "rounds": [],
             "frozen_at": None,
         }
 
     state: dict[str, Any] = {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "project_title": args.title,
         "research_type": args.type,
         "confirm_mode": args.mode,
@@ -494,6 +492,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             "review_file": f"{PROPOSAL_DIR_NAME}/reviews/phase3_global_audit.md",
         },
         "assembled_file": None,
+        "human_overview_file": HUMAN_OVERVIEW_FILENAME,
         "handoff_exported_at": None,
     }
     save_state(root, state)
@@ -600,6 +599,13 @@ def cmd_status(args: argparse.Namespace) -> int:
         f"Phase 3 Global Audit: status={ga['status']} rounds={ga['rounds_used']}/{ga['max_rounds']} "
         f"verdict={ga['verdict']} assembled={st.get('assembled_file')}"
     )
+    ov_rel = st.get("human_overview_file") or HUMAN_OVERVIEW_FILENAME
+    ov_path = root / ov_rel
+    if ov_path.is_file():
+        ov_lines = len(ov_path.read_text(encoding="utf-8").splitlines())
+        print(f"Human Overview: {ov_rel} (PRESENT, {ov_lines}/{HUMAN_OVERVIEW_MAX_LINES} lines)")
+    else:
+        print(f"Human Overview: {ov_rel} (MISSING)")
     return 0
 
 
@@ -632,7 +638,7 @@ def cmd_record_round(args: argparse.Namespace) -> int:
         bucket = st["sections"][target]
         st["phase"] = "phase2_sections"
     else:
-        print(f"[ERROR] Unknown target '{target}'. Use 'feasibility', 'global_audit', or S01..S08.", file=sys.stderr)
+        print(f"[ERROR] Unknown target '{target}'. Use 'feasibility', 'global_audit', or S01..S04.", file=sys.stderr)
         return 1
 
     max_rounds = int(bucket["max_rounds"])
@@ -792,8 +798,9 @@ def cmd_assemble(args: argparse.Namespace) -> int:
     header = (
         f"# {st['project_title']}\n\n"
         f"> **版本状态**：`{args.version}` ｜ **生成时间**：`{_utc_now()}` ｜ **研究类型**：`{st['research_type']}`  \n"
+        f"> **文档定位**：仅供下游实验 Agent 对照执行的精简 4 节规范（人工检阅与决策总览见同目录 `{HUMAN_OVERVIEW_FILENAME}`）  \n"
         f"> **方案生成流程**：`research-proposal-kit`（Phase 1 可行性判定 `{feas.get('verdict')}` / 选定路线 `{feas.get('selected_route') or 'N/A'}`；"
-        f"对手审稿模型 `{peer_label}`；逐节独立协商 ≤3 轮）  \n"
+        f"对手审稿模型 `{peer_label}`；逐节独立协商 ≤2 轮）  \n"
         f"> **下游衔接**：实验阶段交由 `t3-agent-workflow-template` 按本文件与 `proposal/handoff_to_t3.json` 执行；"
         f"论文写作交由 `paper-writing-kit` 按 `proposal/GLOSSARY_seed.md` 与实验统计账本执行。\n\n"
         "---\n\n"
@@ -840,6 +847,7 @@ def check_workspace(root: Path, strict: bool = False) -> tuple[list[str], list[s
         f"{KIT_DIR_NAME}/templates/03_debate_prompts.md",
         f"{KIT_DIR_NAME}/templates/04_handoff_to_t3.md",
         f"{KIT_DIR_NAME}/templates/05_glossary_seed.md",
+        f"{KIT_DIR_NAME}/templates/06_human_overview.md",
         f"{KIT_DIR_NAME}/scripts/proposal_tools.py",
     ]
     for rel in required_kit_files:
@@ -924,7 +932,7 @@ def check_workspace(root: Path, strict: bool = False) -> tuple[list[str], list[s
         for sid, _, _ in SECTIONS:
             sec = st.get("sections", {}).get(sid, {})
             r_used = int(sec.get("rounds_used", 0))
-            r_max = int(sec.get("max_rounds", 3))
+            r_max = int(sec.get("max_rounds", 2))
             if r_used > r_max:
                 errors.append(f"Section {sid} exceeded max debate rounds: {r_used}/{r_max}")
             if r_used > 0 or sec.get("status") != "pending":
@@ -936,7 +944,7 @@ def check_workspace(root: Path, strict: bool = False) -> tuple[list[str], list[s
         if int(ga.get("rounds_used", 0)) > int(ga.get("max_rounds", 1)):
             errors.append(f"Phase 3 global_audit exceeded max rounds: {ga.get('rounds_used')}/{ga.get('max_rounds')}")
 
-        # Assembled research_design.md checks
+        # Assembled research_design.md & human overview checks
         assembled_rel = st.get("assembled_file")
         if assembled_rel:
             assembled_path = root / assembled_rel
@@ -945,6 +953,9 @@ def check_workspace(root: Path, strict: bool = False) -> tuple[list[str], list[s
             else:
                 dtxt = assembled_path.read_text(encoding="utf-8")
                 errors.extend(_check_markdown_fences(dtxt, assembled_rel))
+                for pat in SECRET_PATTERNS:
+                    if pat.search(dtxt):
+                        errors.append(f"Potential plaintext secret in {assembled_rel}")
                 for pat in UNRESOLVED_PLACEHOLDER_PATTERNS:
                     m = pat.search(dtxt)
                     if m:
@@ -956,6 +967,26 @@ def check_workspace(root: Path, strict: bool = False) -> tuple[list[str], list[s
                     warnings.append(f"{assembled_rel}: missing calibration baseline stage (Step 0 / Exp 0)")
                 if "L0" not in dtxt or "L1" not in dtxt:
                     warnings.append(f"{assembled_rel}: missing downstream T3 L0/L1/L2 handoff stratification")
+
+            ov_rel = st.get("human_overview_file") or HUMAN_OVERVIEW_FILENAME
+            ov_path = root / ov_rel
+            if not ov_path.is_file():
+                warnings.append(f"Missing human review overview document: {ov_rel} (generate from 06_human_overview.md)")
+            else:
+                ov_txt = ov_path.read_text(encoding="utf-8")
+                errors.extend(_check_markdown_fences(ov_txt, ov_rel))
+                for pat in SECRET_PATTERNS:
+                    if pat.search(ov_txt):
+                        errors.append(f"Potential plaintext secret in {ov_rel}")
+                for pat in UNRESOLVED_PLACEHOLDER_PATTERNS:
+                    m = pat.search(ov_txt)
+                    if m:
+                        warnings.append(f"{ov_rel}: unresolved placeholder '{m.group(0)}' detected")
+                ov_lines = len(ov_txt.splitlines())
+                if ov_lines > HUMAN_OVERVIEW_MAX_LINES:
+                    warnings.append(
+                        f"{ov_rel}: {ov_lines} lines exceeds recommended max {HUMAN_OVERVIEW_MAX_LINES} lines"
+                    )
 
     if strict and warnings:
         errors.extend(warnings)
@@ -987,11 +1018,11 @@ def cmd_export_handoff(args: argparse.Namespace) -> int:
 
     rqs = sorted(set(re.findall(r"\bRQ\d+\b", design_text)), key=lambda x: int(x[2:]))
     exps = sorted(
-        set(re.findall(r"\b(?:Step\s*0\.5|Step\s*\d+|Exp\s*\d+)\b", design_text)),
+        set(re.findall(r"\b(?:Step\s*0\.5|Step\s*\d+|Exp\s*\d+[a-z]?)\b", design_text)),
     )
 
     handoff = {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "generated_at": _utc_now(),
         "source_workflow": "research-proposal-kit",
         "target_experiment_workflow": T3_TEMPLATE_REPO,
@@ -999,6 +1030,7 @@ def cmd_export_handoff(args: argparse.Namespace) -> int:
         "project_title": st["project_title"],
         "research_type": st["research_type"],
         "design_document": assembled_rel,
+        "human_overview_document": st.get("human_overview_file") or HUMAN_OVERVIEW_FILENAME,
         "feasibility_verdict": st["feasibility"].get("verdict"),
         "selected_route": st["feasibility"].get("selected_route"),
         "peer_reviewer_used": st.get("selected_peer"),
@@ -1017,8 +1049,8 @@ def cmd_export_handoff(args: argparse.Namespace) -> int:
         },
         "recommended_first_actions": [
             "安装 t3-agent-workflow-template 至项目根目录（AGENTS.md, GEMINI.md, .agents/）并运行 python .agents/scripts/check_workflow_consistency.py --strict-crlf",
-            "按 research_design.md 第 8 节 L0/L1/L2 预拆解表创建物理独立的 L0 纯通用原语与 L1 编排骨架",
-            "在远程 GPU 上先跑 Step 0（基准校准）与 Step 0.5（小样本摸底探针），经人工拍板后再启动全量 P0 实验",
+            "按 research_design.md 第 4 节 L0/L1/L2 预拆解表创建物理独立的 L0 纯通用原语与 L1 编排骨架",
+            "在计算端先跑 Step 0（基础管线校准）与 Step 0.5（小样本摸底探针），经人工拍板后再启动全量 P0 实验",
         ],
         "paper_handoff": {
             "glossary_seed": f"{PROPOSAL_DIR_NAME}/GLOSSARY_seed.md",
@@ -1030,16 +1062,17 @@ def cmd_export_handoff(args: argparse.Namespace) -> int:
     handoff_path.write_text(json.dumps(handoff, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     glossary_seed_path = root / PROPOSAL_DIR_NAME / "GLOSSARY_seed.md"
-    s07_path = root / st["sections"]["S07"]["file"]
+    s02_sec = st["sections"].get("S02") or {}
+    s02_path = root / s02_sec["file"] if s02_sec.get("file") else None
     if not glossary_seed_path.exists() or args.force:
         base_glossary = _template_text(root, "05_glossary_seed.md")
-        if s07_path.is_file():
-            s07_text = s07_path.read_text(encoding="utf-8")
-            m = re.search(r"(^###?.*术语.*$[\s\S]*)", s07_text, re.MULTILINE)
+        if s02_path is not None and s02_path.is_file():
+            s02_text = s02_path.read_text(encoding="utf-8")
+            m = re.search(r"(^###?.*(?:术语|符号).*$[\s\S]*)", s02_text, re.MULTILINE)
             if m:
                 base_glossary = (
                     base_glossary.rstrip()
-                    + "\n\n---\n\n## Extracted Draft from S07\n\n"
+                    + "\n\n---\n\n## Extracted Draft from S02\n\n"
                     + m.group(1).strip()
                     + "\n"
                 )
@@ -1104,10 +1137,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--root", default=".", help="Project root directory")
     p_status.set_defaults(func=cmd_status)
 
-    p_rec = sub.add_parser("record-round", help="Record one cross-model debate round (hard cap <= 3).")
+    p_rec = sub.add_parser("record-round", help="Record one cross-model debate round (Phase 1 <=3, Phase 2 <=2, Phase 3 =1).")
     p_rec.add_argument("--root", default=".", help="Project root directory")
-    p_rec.add_argument("--target", required=True, help="feasibility | global_audit | S01..S08")
-    p_rec.add_argument("--round", type=int, required=True, help="Round number (1..3, or 1 for global_audit)")
+    p_rec.add_argument("--target", required=True, help="feasibility | global_audit | S01..S04")
+    p_rec.add_argument("--round", type=int, required=True, help="Round number (1..3 for feasibility, 1..2 for sections, 1 for global_audit)")
     p_rec.add_argument("--verdict", required=True, help="ACCEPT|REVISE|REJECT|CONSENSUS|DISPUTED|PASS|PASS_WITH_FIXES|BLOCK")
     p_rec.add_argument("--peer", default="", help="Peer model identifier")
     p_rec.add_argument("--summary", required=True, help="Compact summary of debate round")
@@ -1123,7 +1156,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_frz = sub.add_parser("freeze-section", help="Freeze a finalized Phase 2 section and append contract anchors.")
     p_frz.add_argument("--root", default=".", help="Project root directory")
-    p_frz.add_argument("--section", required=True, help="S01..S08")
+    p_frz.add_argument("--section", required=True, help="S01..S04")
     p_frz.add_argument("--verdict", default="CONSENSUS", help="Final section verdict (CONSENSUS/DISPUTED/ACCEPTED)")
     p_frz.add_argument("--anchor", action="append", default=[], help="Anchor line to append to 02_global_contract.md")
     p_frz.add_argument("--allow-zero-rounds", action="store_true", help="Bypass >=1 debate round requirement")
